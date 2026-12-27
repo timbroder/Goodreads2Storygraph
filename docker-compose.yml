@@ -26,7 +26,7 @@ services:
       - CRON_SCHEDULE=${CRON_SCHEDULE:-0 3 * * *}
 
       # Playwright/browser settings
-      - HEADLESS=${HEADLESS:-true}
+      - HEADLESS=${HEADLESS:-false}
 
       # Logging
       - LOG_LEVEL=${LOG_LEVEL:-INFO}

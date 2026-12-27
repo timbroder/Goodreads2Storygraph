@@ -1,9 +1,10 @@
 """Browser launch configuration with stealth settings.
 
-Amazon's auth page blocks standard headless Chromium. This module
-configures Playwright to be harder to detect as automated:
-- Uses Chromium's "new" headless mode (--headless=new) which behaves
-  identically to headed mode
+Amazon's auth page blocks headless Chromium, so the browser is visible by
+default. This module also configures Playwright to be harder to detect as
+automated:
+- When headless is asked for, uses Chromium's "new" headless mode
+  (--headless=new), which behaves more like headed mode
 - Sets a realistic user-agent string
 - Disables automation-revealing flags (navigator.webdriver, etc.)
 """
@@ -33,7 +34,7 @@ STEALTH_ARGS = [
 
 
 def launch_browser(
-    playwright: Playwright, headless: bool = True, channel: Optional[str] = None
+    playwright: Playwright, headless: bool = False, channel: Optional[str] = None
 ) -> Browser:
     """Launch Chromium with stealth settings to avoid bot detection.
 

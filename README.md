@@ -217,7 +217,7 @@ CRON_SCHEDULE=0 6,18 * * *
 |----------|---------|-------------|
 | `CRON_SCHEDULE` | `0 3 * * *` | When to run sync |
 | `TZ` | `America/New_York` | Timezone |
-| `HEADLESS` | `true` | Hide browser window |
+| `HEADLESS` | `false` | Hide browser window (Goodreads login has stopped working with this on) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DRY_RUN` | `false` | Test mode (no upload) |
 | `FORCE_FULL_SYNC` | `false` | Ignore change detection |

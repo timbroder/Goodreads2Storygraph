@@ -53,7 +53,8 @@ sed "s|{{CRON_SCHEDULE}}|$CRON_SCHEDULE|g" /app/crontab.template > /tmp/crontab.
     echo "GOODREADS_PASSWORD=$GOODREADS_PASSWORD"
     echo "STORYGRAPH_EMAIL=$STORYGRAPH_EMAIL"
     echo "STORYGRAPH_PASSWORD=$STORYGRAPH_PASSWORD"
-    echo "HEADLESS=${HEADLESS:-true}"
+    echo "HEADLESS=${HEADLESS:-false}"
+    echo "DISPLAY=$DISPLAY"
     echo "LOG_LEVEL=${LOG_LEVEL:-INFO}"
     echo "TZ=$TZ"
     [ -n "$MAX_SYNC_ITEMS" ] && echo "MAX_SYNC_ITEMS=$MAX_SYNC_ITEMS"
@@ -74,6 +75,15 @@ echo "Service initialization complete"
 echo "Logs will be written to: /data/logs/"
 echo "Next scheduled run: $(date -d "$(echo $CRON_SCHEDULE | awk '{print $2":"$1}')" '+%Y-%m-%d %H:%M' 2>/dev/null || echo 'See crontab schedule')"
 echo "=================================================="
+
+# Start a virtual screen for the browser window, which every sync shares
+echo "Starting virtual screen $DISPLAY"
+rm -f "/tmp/.X${DISPLAY#:}-lock"  # Left behind when the container restarts
+Xvfb "$DISPLAY" -screen 0 1280x1024x24 -nolisten tcp &
+for _ in {1..20}; do
+    [ -e "/tmp/.X11-unix/X${DISPLAY#:}" ] && break
+    sleep 0.25
+done
 
 # Run initial sync if INITIAL_SYNC is set
 if [ "$INITIAL_SYNC" = "true" ]; then

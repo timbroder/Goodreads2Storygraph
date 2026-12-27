@@ -8,6 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
     cron \
     tzdata \
+    xvfb \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements and install Python dependencies
@@ -41,7 +42,9 @@ RUN chown -R pwuser:pwuser /app /data
 USER pwuser
 
 # Set environment defaults
-ENV HEADLESS=true \
+# DISPLAY is the virtual screen that entrypoint.sh starts
+ENV HEADLESS=false \
+    DISPLAY=:99 \
     LOG_LEVEL=INFO \
     TZ=America/New_York \
     CRON_SCHEDULE="0 3 * * *"

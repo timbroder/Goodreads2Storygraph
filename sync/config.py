@@ -108,7 +108,7 @@ class Config:
     def __init__(
         self,
         accounts: List[AccountConfig],
-        headless: bool = True,
+        headless: bool = False,
         log_level: str = "INFO",
         dry_run: bool = False,
         force_sync: bool = False,
@@ -261,7 +261,7 @@ def load_config() -> Config:
     # Load global settings from env vars
     config = Config(
         accounts=accounts,
-        headless=os.getenv("HEADLESS", "true").lower() == "true",
+        headless=os.getenv("HEADLESS", "false").lower() == "true",
         log_level=os.getenv("LOG_LEVEL", "INFO"),
         dry_run=os.getenv("DRY_RUN", "false").lower() == "true",
         force_sync=os.getenv("FORCE_FULL_SYNC", "false").lower() == "true",

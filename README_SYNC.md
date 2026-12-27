@@ -90,7 +90,7 @@ docker compose up -d
 |----------|---------|-------------|
 | `CRON_SCHEDULE` | `0 3 * * *` | Cron expression for sync schedule |
 | `TZ` | `America/New_York` | Timezone for scheduling |
-| `HEADLESS` | `true` | Run browser in headless mode |
+| `HEADLESS` | `false` | Run browser in headless mode. Goodreads login has stopped working with this on |
 | `LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL) |
 | `MAX_SYNC_ITEMS` | (no limit) | Maximum books to sync (for testing) |
 | `DRY_RUN` | `false` | Export but don't upload (testing mode) |
@@ -279,10 +279,8 @@ data/
   ```bash
   rm data/state/playwright_storage_*.json
   ```
-- Run in non-headless mode to see what's happening:
-  ```bash
-  docker exec goodreads-sync sh -c "HEADLESS=false python -m sync.main"
-  ```
+- Make sure `HEADLESS` isn't set to `true` in `.env`
+- Look at the screenshots in `data/artifacts/screenshots/` to see what the browser saw
 
 #### 2. CAPTCHA Challenges
 
@@ -343,7 +341,7 @@ docker compose run --user root goodreads-sync python -m sync.main
 
 Enable detailed logging:
 ```bash
-docker exec goodreads-sync sh -c "LOG_LEVEL=DEBUG HEADLESS=false python -m sync.main"
+docker exec goodreads-sync sh -c "LOG_LEVEL=DEBUG python -m sync.main"
 ```
 
 ### Viewing Error Screenshots
@@ -481,11 +479,8 @@ docker compose up -d
 ```
 
 ### Q: Can I see the browser while it runs?
-**A:** Yes, set `HEADLESS=false` and run manually:
-```bash
-docker exec goodreads-sync sh -c "HEADLESS=false python -m sync.main"
-```
-Note: This requires X11 forwarding or VNC if running remotely.
+**A:** Yes, if you [run it without Docker](#running-without-docker). In Docker the window opens on a
+virtual screen that you can't see, but errors save screenshots to `data/artifacts/screenshots/`.
 
 ---
 
