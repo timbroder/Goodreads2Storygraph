@@ -143,7 +143,6 @@ class FirstSync(Enum):
 
 @dataclass
 class SyncRequest:
-    show_browser: bool = False
     goodreads_csv: Optional[str] = None  # Use this export instead of downloading one
     first_sync: Optional[FirstSync] = None
     storygraph_csv: Optional[str] = None  # For FirstSync.COMPARE
@@ -189,7 +188,7 @@ def run_sync(
     with sync_playwright() as playwright:
         browser = open_browser(
             playwright,
-            headless=not request.show_browser,
+            headless=False,  # Goodreads turns away hidden browsers
             on_download=lambda: on_stage("Downloading a browser to work with. This only happens once…"),
         )
 
@@ -258,6 +257,11 @@ def explain(error: BaseException) -> str:
         return text
     if isinstance(error, LoginRequiredError):
         return f"{error.service} has signed you out. Sign in again above, then sync."
+    if "has been closed" in text:
+        return (
+            "The browser window was closed, so the sync stopped. The books copied so far are "
+            "saved. Click Sync Now to carry on, and leave the window open this time."
+        )
     if any(code in text for code in _OFFLINE_CODES):
         return "Couldn't connect. Check your internet connection, then try again."
     if isinstance(error, NoBrowserError):

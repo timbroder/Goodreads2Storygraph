@@ -20,7 +20,7 @@ from desktop.storage import DAY, Settings
 from sync import browser as sync_browser
 from sync.config import Config
 from sync.engine import SyncResult
-from sync.exceptions import GoodreadsExportError, LoginRequiredError, StoryGraphUploadError
+from sync.exceptions import GoodreadsExportError, LoginRequiredError, StoryGraphUploadError, SyncError
 from sync.selectors import StoryGraphSelectors
 
 from .fake_sites import FakeSites, book, goodreads_csv
@@ -44,7 +44,8 @@ def sites(monkeypatch):
     fake = FakeSites(list(LIBRARY))
 
     def open_fake_browser(playwright, headless, on_download=None):
-        # Always hidden, so the tests don't need a screen
+        fake.browsers_opened_hidden.append(headless)
+        # Really hidden, so the tests don't need a screen
         browser = browsers.open_browser(playwright, headless=True)
         new_context = browser.new_context
         browser.new_context = lambda **options: fake.serve(new_context(**options))
@@ -132,6 +133,9 @@ class TestWholeApp:
         assert {"book": "uuid-1", "stars": "5", "review": "Très bien – 五"} in sites.actions
         assert {"book": "uuid-2", "shelf": "to read"} in sites.actions
 
+        # Goodreads turns away hidden browsers
+        assert sites.browsers_opened_hidden == [False, False, False]
+
         # The next sync has nothing to do except retry the one that failed
         sites.actions.clear()
         sites.missing_from_storygraph = set()
@@ -190,6 +194,15 @@ class TestWholeApp:
         do_sync(first_sync=FirstSync.COPY_ALL)
         assert {"book": "uuid-7", "shelf": "read"} in sites.actions
         assert [a["stars"] for a in sites.actions if "stars" in a] == ["4"]
+
+    @pytest.mark.parametrize("site_name", ["www.goodreads.com", "app.thestorygraph.com"])
+    def test_closing_the_browser_window_is_not_mistaken_for_being_signed_out(self, sites, site_name):
+        for site in (GOODREADS, STORYGRAPH):
+            assert service.sign_in(site, Event(), Event(), on_download=lambda: None)
+        sites.close_window_on = site_name
+        with pytest.raises(SyncError) as error:
+            do_sync(first_sync=FirstSync.COPY_ALL)
+        assert "window was closed" in explain(error.value)
 
     def test_only_new_changes(self, sites):
         for site in (GOODREADS, STORYGRAPH):
@@ -291,6 +304,7 @@ class TestExplain:
         (GoodreadsExportError("Export failed: no button"), "Goodreads Export File"),
         (StoryGraphUploadError("StoryGraph stopped responding"), "saved"),
         (browsers.NoBrowserError("Downloading a browser failed"), "Google Chrome"),
+        (StoryGraphUploadError("Page.goto: Target page, context or browser has been closed"), "window was closed"),
         (ValueError("huh"), "Something went wrong"),
     ])
     def test_messages(self, error, expected):

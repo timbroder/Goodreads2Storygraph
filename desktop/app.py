@@ -194,7 +194,7 @@ def self_test(report: Path) -> int:
 
         for name, installed in (("installed browser", INSTALLED_BROWSERS), ("downloaded browser", ())):
             with sync_playwright() as playwright:
-                browser = open_browser(playwright, headless=True, installed=installed)
+                browser = open_browser(playwright, headless=False, installed=installed)
                 page = browser.new_page()
                 page.goto("data:text/html,<title>It works</title>")
                 if page.title() != "It works":

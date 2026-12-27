@@ -33,8 +33,12 @@ The app isn't registered with Microsoft or Apple yet, so your computer will warn
 Copying takes around half a minute per book, so a big library can take hours the first time. You can
 stop whenever you like and carry on later. After that, only new and changed books are copied.
 
-Tick **Sync automatically every day** to have the app do this in the background. To bring the window
-back, click its icon near the clock (Windows) or in the menu bar (Mac).
+While it syncs, a browser window opens and works by itself. You can put other windows in front of it
+and carry on using your computer, but don't close or minimize it.
+
+Tick **Sync automatically every day** to have the app do this by itself. The browser window will
+appear for each sync. To bring the app back, click its icon near the clock (Windows) or in the menu
+bar (Mac).
 
 ### Your passwords and data
 
@@ -44,8 +48,8 @@ computer remembers that you're signed in, like a browser does, and nothing is se
 
 ### If something goes wrong
 
-- **It keeps asking you to sign in.** Turn on **Help > Show the Browser While Syncing** and sync
-  again. If a site is asking you to prove you're not a robot, you'll be able to see it.
+- **It keeps asking you to sign in.** Watch the browser window while it syncs. A site may be asking
+  you to prove you're not a robot.
 - **It can't get your library from Goodreads.** On Goodreads, go to **My Books > Import and export**
   and click **Export Library**. Then choose **File > Sync from a Goodreads Export File** in the app.
 - **Anything else.** Choose **Help > Report a Problem** and describe what happened. The files in
@@ -56,7 +60,8 @@ computer remembers that you're signed in, like a browser does, and nothing is se
 
 The app is a [Qt](https://doc.qt.io/qtforpython-6/) window (`desktop/`) around the same `sync`
 package that the Docker service uses. It drives Chrome or Edge if either is installed, and downloads
-its own copy of Chromium if not.
+its own copy of Chromium if not. The browser is always visible, because Goodreads stopped working with
+a headless one.
 
 ```bash
 pip install -r requirements-desktop.txt

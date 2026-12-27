@@ -51,6 +51,9 @@ class StoryGraphClient:
                     self._save_storage_state()  # Keep cookies the site just renewed
                     return
 
+                if self.page.is_closed():
+                    raise StoryGraphUploadError("The browser window has been closed")
+
                 logger.info("Stored session expired")
                 self._save_screenshot("session_expired")
                 self.page.close()

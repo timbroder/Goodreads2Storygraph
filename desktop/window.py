@@ -140,7 +140,7 @@ class MainWindow(QMainWindow):
         self.message.setWordWrap(True)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.message.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.message.setMinimumHeight(self.fontMetrics().lineSpacing() * 3)
+        self.message.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
         self.failed_button = QPushButton("Show Books That Weren't Copied")
         self.failed_button.clicked.connect(self._show_failed)
 
@@ -148,7 +148,7 @@ class MainWindow(QMainWindow):
         self.auto_sync.setChecked(self.settings.auto_sync)
         self.auto_sync.toggled.connect(self._auto_sync_toggled)
         self.auto_sync.setEnabled(self._can_hide)
-        auto_hint = QLabel("Opens in the background when you log in to your computer.")
+        auto_hint = QLabel("The app opens when you log in. A browser window appears while it syncs.")
         auto_hint.setIndent(24)
         auto_hint.setEnabled(False)
 
@@ -184,11 +184,6 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.start_over_action)
 
         help_menu = self.menuBar().addMenu("Help")
-        show_browser = QAction("Show the Browser While Syncing", self)
-        show_browser.setCheckable(True)
-        show_browser.setChecked(self.settings.show_browser)
-        show_browser.toggled.connect(self._show_browser_toggled)
-        help_menu.addAction(show_browser)
         logs = QAction("Open Logs Folder", self)
         logs.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs_dir().resolve())))
@@ -302,7 +297,6 @@ class MainWindow(QMainWindow):
             request.first_sync = dialog.choice
             request.storygraph_csv = dialog.storygraph_csv
 
-        request.show_browser = self.settings.show_browser
         self._automatic = automatic
         self._failed = []
         self._sync_started = self.settings.last_attempt = time.time()
@@ -328,11 +322,12 @@ class MainWindow(QMainWindow):
         if position > 3:
             each = (time.monotonic() - self._first_book_started) / (position - 1)
             text += f"\n{_describe_time_left(each * (total - position + 1))}"
+        text += (
+            "\nYou can use other windows, but don't close or minimize the browser window "
+            "that's doing the copying."
+        )
         if total > 20:
-            text += (
-                " You can stop at any time and carry on later. "
-                "Keep your computer awake while this runs."
-            )
+            text += " Keep your computer awake. You can stop at any time and carry on later."
         if self.stop_button.isEnabled():
             self.message.setText(text)
 
@@ -384,10 +379,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, text)
             return
         self.settings.auto_sync = enabled
-        self.settings.save()
-
-    def _show_browser_toggled(self, enabled: bool) -> None:
-        self.settings.show_browser = enabled
         self.settings.save()
 
     def _start_over(self) -> None:

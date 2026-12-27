@@ -53,7 +53,6 @@ def remove_old_files(now: Optional[float] = None) -> None:
 @dataclass
 class Settings:
     auto_sync: bool = False
-    show_browser: bool = False
     last_attempt: float = 0
     last_success: float = 0
     signed_out: List[str] = field(default_factory=list)  # Sites that ended our session

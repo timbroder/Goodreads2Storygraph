@@ -37,6 +37,8 @@ class FakeSites:
         self.sign_in_automatically = True
         self.signed_out = set()  # Sites that ignore their session cookie
         self.offline = False
+        self.browsers_opened_hidden = []  # For each browser, whether it was headless
+        self.close_window_on = None  # Hostname whose window the user closes on arrival
         self.actions = []  # What was done on StoryGraph, in order
 
     def serve(self, context):
@@ -54,6 +56,11 @@ class FakeSites:
         }.get(url.hostname)
         if page is None:
             return route.abort()
+        if url.hostname == self.close_window_on and url.path == "/":
+            script = "setTimeout(() => fetch('/close-window'), 300)"
+            return route.fulfill(content_type="text/html", body=f"<script>{script}</script>")
+        if url.path == "/close-window":
+            return route.request.frame.page.close()  # As if the user had closed it
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
         body = page(url.path, query, route.request.headers.get("cookie", ""))
         if isinstance(body, dict):
