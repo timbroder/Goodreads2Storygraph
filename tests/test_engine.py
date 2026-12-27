@@ -1,0 +1,146 @@
+"""Tests for the sync loop shared by the command line and the desktop app."""
+
+import logging
+
+import pytest
+from playwright.sync_api import Error as BrowserError
+
+from sync import engine
+from sync.config import AccountConfig, Config
+from sync.exceptions import BookNotFoundError, BookSyncError, StoryGraphUploadError
+from sync.main import seed_state
+from sync.state import load_state
+
+from .fake_sites import book, goodreads_csv
+
+
+class FakeClient:
+    """Stands in for StoryGraphClient. `outcomes` maps titles to exceptions to raise."""
+
+    outcomes = {}
+    added = []
+
+    def __init__(self, *args):
+        pass
+
+    def login(self):
+        pass
+
+    def add_book(self, record):
+        FakeClient.added.append(record.title)
+        if record.title in FakeClient.outcomes:
+            raise FakeClient.outcomes[record.title]
+
+    def wait_with_jitter(self, *args):
+        pass
+
+    def close(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def fake_client(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATA_PATH", str(tmp_path))
+    monkeypatch.setattr(engine, "StoryGraphClient", FakeClient)
+    FakeClient.outcomes, FakeClient.added = {}, []
+
+
+@pytest.fixture
+def sync(tmp_path):
+    def run(books, **kwargs):
+        path = tmp_path / "library.csv"
+        path.write_text(goodreads_csv(books), encoding="utf-8")
+        account = AccountConfig("default", "", "", "", "")
+        FakeClient.added = []
+        return engine.sync_csv(
+            str(path), account, Config([account]), logging.getLogger("test"),
+            get_browser=lambda: None, **kwargs,
+        )
+    return run
+
+
+BOOKS = [book("1", "One"), book("2", "Two"), book("3", "Three"), book("4", "Four")]
+
+
+def test_syncs_everything_then_nothing(sync):
+    assert sync(BOOKS).synced == 4
+    assert sync(BOOKS).synced == 0
+    assert FakeClient.added == []
+
+
+def test_only_changed_books_are_synced_again(sync):
+    sync(BOOKS)
+    changed = [book("1", "One", **{"My Review": "Loved it"})] + BOOKS[1:]
+    assert sync(changed).synced == 1
+    assert FakeClient.added == ["One"]
+
+
+def test_reports_progress_before_each_book(sync):
+    seen = []
+    sync(BOOKS[:2], on_progress=lambda i, total, b: seen.append((i, total, b.title)))
+    assert seen == [(1, 2, "One"), (2, 2, "Two")]
+
+
+def test_records_books_that_fail(sync):
+    FakeClient.outcomes = {"Two": BookNotFoundError("no"), "Three": BookSyncError("bad page")}
+    result = sync(BOOKS)
+    assert result.synced == 2
+    assert [(b.title, why) for b, why in result.failed] == [("Two", "not found"), ("Three", "bad page")]
+    assert set(load_state("default")["failed_books"]) == {"2", "3"}
+
+
+def test_stopping_keeps_progress_and_carries_on_next_time(sync):
+    result = sync(BOOKS, should_stop=lambda: len(FakeClient.added) >= 2)
+    assert (result.synced, result.stopped) == (2, True)
+    result = sync(BOOKS)
+    assert (result.synced, result.stopped) == (2, False)
+    assert FakeClient.added == ["Three", "Four"]
+
+
+def test_page_that_will_not_load_is_tried_again_without_counting_as_failed(sync):
+    FakeClient.outcomes = {"Two": BrowserError("net::ERR_TIMED_OUT")}
+    result = sync(BOOKS)
+    assert (result.synced, result.skipped, result.failed) == (3, 1, [])
+    assert load_state("default")["failed_books"] == {}
+    FakeClient.outcomes = {}
+    assert sync(BOOKS).synced == 1
+    assert FakeClient.added == ["Two"]
+
+
+def test_change_that_did_not_load_is_not_forgotten(sync):
+    """The unchanged-CSV shortcut must not hide a changed book we never got to."""
+    sync(BOOKS)
+    changed = [book("1", "One", shelf="to-read")] + BOOKS[1:]
+    FakeClient.outcomes = {"One": BrowserError("net::ERR_TIMED_OUT")}
+    sync(changed)
+    FakeClient.outcomes = {}
+    assert sync(changed).synced == 1
+
+
+def test_gives_up_when_the_connection_is_lost(sync):
+    FakeClient.outcomes = {b["Title"]: BrowserError("net::ERR_INTERNET_DISCONNECTED") for b in BOOKS}
+    with pytest.raises(StoryGraphUploadError, match="ERR_INTERNET_DISCONNECTED"):
+        sync(BOOKS)
+    assert len(FakeClient.added) == 3
+    FakeClient.outcomes = {}
+    assert sync(BOOKS).synced == 4
+
+
+class TestSeedState:
+    @pytest.fixture
+    def goodreads(self, tmp_path):
+        path = tmp_path / "goodreads.csv"
+        path.write_text(goodreads_csv([
+            book("1", "Dune (Dune, #1)"), book("2", "Emma"), book("3", "Persuasion"),
+        ]), encoding="utf-8")
+        return str(path)
+
+    def test_compares_with_storygraph_export(self, goodreads, tmp_path):
+        storygraph = tmp_path / "storygraph.csv"
+        storygraph.write_text("Title,Authors,ISBN/UID\nDune,A. Writer,\nOther,B,9780000000002\n", encoding="utf-8")
+        assert seed_state(goodreads, str(storygraph)) == 0
+        assert set(load_state("default")["books"]) == {"1", "2"}  # By title, by ISBN
+
+    def test_rejects_a_goodreads_export_given_as_the_storygraph_one(self, goodreads):
+        assert seed_state(goodreads, goodreads) == 1
+        assert load_state("default") is None

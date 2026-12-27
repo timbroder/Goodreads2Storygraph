@@ -7,11 +7,16 @@ import time
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from playwright.sync_api import Browser, Page
 
-from .exceptions import BookNotFoundError, BookSyncError, StoryGraphUploadError
+from .exceptions import (
+    BookNotFoundError,
+    BookSyncError,
+    LoginRequiredError,
+    StoryGraphUploadError,
+)
 from .models import BookRecord
 from .paths import artifacts_dir, state_dir
 from .selectors import StoryGraphSelectors
@@ -43,11 +48,16 @@ class StoryGraphClient:
 
                 if self._is_logged_in():
                     logger.info("Stored session is valid")
+                    self._save_storage_state()  # Keep cookies the site just renewed
                     return
 
-                logger.info("Stored session expired, logging in with credentials")
+                logger.info("Stored session expired")
+                self._save_screenshot("session_expired")
                 self.page.close()
                 context.close()
+
+            if not self.password:
+                raise LoginRequiredError("StoryGraph")
 
             context = self.browser.new_context()
             self.page = context.new_page()
@@ -78,7 +88,7 @@ class StoryGraphClient:
             logger.info("Login successful")
             self._save_storage_state()
 
-        except StoryGraphUploadError:
+        except (LoginRequiredError, StoryGraphUploadError):
             raise
         except Exception as e:
             self._save_screenshot("login_error")
@@ -485,11 +495,23 @@ class StoryGraphClient:
         except Exception as e:
             logger.warning(f"Could not set read dates: {e}")
 
-    def wait_with_jitter(self, delay_min: float = 3.0, delay_max: float = 8.0) -> None:
-        """Wait a random amount of time to avoid rate limiting."""
+    def wait_with_jitter(
+        self,
+        delay_min: float = 3.0,
+        delay_max: float = 8.0,
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        """Wait a random amount of time to avoid rate limiting.
+
+        Returns early if should_stop starts returning True.
+        """
         delay = random.uniform(delay_min, delay_max)
         logger.debug(f"Waiting {delay:.1f}s before next operation")
-        time.sleep(delay)
+        deadline = time.monotonic() + delay
+        while (remaining := deadline - time.monotonic()) > 0:
+            if should_stop and should_stop():
+                return
+            time.sleep(min(remaining, 0.25))
 
     def close(self) -> None:
         """Close browser context and page."""
@@ -557,7 +579,7 @@ class StoryGraphClient:
             html_dir = artifacts_dir() / "html" / timestamp
             html_dir.mkdir(parents=True, exist_ok=True)
             html_path = html_dir / f"{name}.html"
-            html_path.write_text(self.page.content())
+            html_path.write_text(self.page.content(), encoding="utf-8")
             logger.info(f"HTML saved: {html_path}")
         except Exception as e:
             logger.warning(f"Failed to save HTML: {e}")

@@ -9,7 +9,7 @@ from typing import Optional
 from playwright.sync_api import Browser, Page
 
 from .browser import STEALTH_USER_AGENT
-from .exceptions import GoodreadsExportError, PlaywrightError
+from .exceptions import GoodreadsExportError, LoginRequiredError, PlaywrightError
 from .paths import artifacts_dir, state_dir
 from .selectors import GoodreadsSelectors
 
@@ -42,6 +42,7 @@ class GoodreadsClient:
         Login to Goodreads using stored session or credentials.
 
         Raises:
+            LoginRequiredError: If the session has expired and no password is set
             GoodreadsExportError: If login fails
         """
         try:
@@ -60,11 +61,16 @@ class GoodreadsClient:
 
                 if self._is_logged_in():
                     logger.info("Stored session is valid")
+                    self._save_storage_state()  # Keep cookies the site just renewed
                     return
 
-                logger.info("Stored session expired, logging in with credentials")
+                logger.info("Stored session expired")
+                self._save_screenshot("session_expired")
                 self.page.close()
                 context.close()
+
+            if not self.password:
+                raise LoginRequiredError("Goodreads")
 
             # Fresh login with stealth user-agent
             context = self.browser.new_context(user_agent=STEALTH_USER_AGENT)
@@ -122,6 +128,8 @@ class GoodreadsClient:
                 else:
                     raise form_error
 
+        except LoginRequiredError:
+            raise
         except Exception as e:
             self._save_screenshot("login_error")
             raise GoodreadsExportError(f"Login failed: {e}")
@@ -267,7 +275,7 @@ class GoodreadsClient:
             html_dir = artifacts_dir() / "html" / timestamp
             html_dir.mkdir(parents=True, exist_ok=True)
             html_path = html_dir / f"{name}.html"
-            html_path.write_text(self.page.content())
+            html_path.write_text(self.page.content(), encoding="utf-8")
             logger.info(f"HTML saved: {html_path}")
         except Exception as e:
             logger.warning(f"Failed to save HTML: {e}")

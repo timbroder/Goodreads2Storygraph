@@ -1,0 +1,137 @@
+"""A stand-in for Goodreads and StoryGraph, served inside a real browser.
+
+The pages have only what the sync's selectors look for, so these tests show that
+the app works against sites shaped the way the selectors expect. They can't show
+that the real sites still look like that.
+"""
+
+import csv
+import io
+from urllib.parse import parse_qs, urlparse
+
+GOODREADS_COLUMNS = [
+    "Book Id", "Title", "Author", "ISBN", "ISBN13", "My Rating",
+    "Date Read", "Date Added", "Exclusive Shelf", "My Review",
+]
+
+
+def goodreads_csv(books) -> str:
+    out = io.StringIO()
+    writer = csv.DictWriter(out, GOODREADS_COLUMNS)
+    writer.writeheader()
+    writer.writerows(books)
+    return out.getvalue()
+
+
+def book(id, title, shelf="read", **extra):
+    return {
+        "Book Id": id, "Title": title, "Author": "A. Writer", "ISBN13": f'="978000000{id:0>4}"',
+        "My Rating": "0", "Date Added": "2024/01/01", "Exclusive Shelf": shelf, **extra,
+    }
+
+
+class FakeSites:
+    def __init__(self, books):
+        self.books = books
+        self.missing_from_storygraph = set()  # Book Ids
+        self.sign_in_automatically = True
+        self.signed_out = set()  # Sites that ignore their session cookie
+        self.offline = False
+        self.actions = []  # What was done on StoryGraph, in order
+
+    def serve(self, context):
+        """Answer every request made from a browser context."""
+        context.route("**/*", self._handle)
+        return context
+
+    def _handle(self, route):
+        url = urlparse(route.request.url)
+        if self.offline:
+            return route.abort("internetdisconnected")
+        page = {
+            "www.goodreads.com": self._goodreads,
+            "app.thestorygraph.com": self._storygraph,
+        }.get(url.hostname)
+        if page is None:
+            return route.abort()
+        query = {k: v[0] for k, v in parse_qs(url.query).items()}
+        body = page(url.path, query, route.request.headers.get("cookie", ""))
+        if isinstance(body, dict):
+            return route.fulfill(**body)
+        route.fulfill(content_type="text/html; charset=utf-8", body=f"<!doctype html><body>{body}")
+
+    def _sign_in_page(self, cookie):
+        auto = "setTimeout(go, 300)" if self.sign_in_automatically else ""
+        return f"""<h1>Sign in</h1><button onclick="go()">Sign in</button><script>
+            function go() {{ document.cookie = "{cookie}=1; path=/; max-age=9999"; location.href = "/"; }}
+            {auto}</script>"""
+
+    # --- Goodreads --------------------------------------------------------------------
+
+    def _goodreads(self, path, query, cookies):
+        signed_in = "gr_session=1" in cookies and "goodreads" not in self.signed_out
+        if path == "/user/sign_in":
+            return self._sign_in_page("gr_session")
+        if path == "/review/import" and signed_in:
+            return """<button class="js-LibraryExport" onclick="
+                document.querySelector('.fileList').innerHTML =
+                    '<a href=&quot;/export/library.csv&quot;>Your export</a>'">Export Library</button>
+                <div class="fileList"></div>"""
+        if path == "/export/library.csv" and signed_in:
+            return {
+                "headers": {
+                    "content-type": "text/csv; charset=utf-8",
+                    "content-disposition": "attachment; filename=goodreads_library_export.csv",
+                },
+                "body": goodreads_csv(self.books),
+            }
+        return '<a href="/review/list">My Books</a>' if signed_in else "<h1>Meet your next book</h1>"
+
+    # --- StoryGraph ---------------------------------------------------------------------
+
+    def _storygraph(self, path, query, cookies):
+        if path == "/users/sign_in":
+            return self._sign_in_page("sg_session")
+        if "sg_session=1" not in cookies or "storygraph" in self.signed_out:
+            return "<h1>Welcome to The StoryGraph</h1>"
+        nav = '<a href="/users/sign_out">Sign out</a>'
+
+        if path == "/did":
+            self.actions.append(query)
+            return nav
+        if path == "/browse":
+            found = [
+                b for b in self.books
+                if b["Book Id"] not in self.missing_from_storygraph
+                and (query["search_term"] in b["ISBN13"] or query["search_term"].startswith(b["Title"]))
+            ]
+            return nav + "".join(f'<div class="book-pane" data-book-id="uuid-{b["Book Id"]}"></div>' for b in found)
+        if path.startswith("/books/"):
+            uuid = path.split("/")[-1]
+            done = f"location.href='/did?book={uuid}&shelf='+this.innerText"
+            options = "".join(
+                f'<button class="read-status-button" onclick="{done}">{shelf}</button>'
+                for shelf in ("read", "currently reading", "did not finish")
+            )
+            return f"""{nav}<div class="dropdown">
+                <button class="read-status-button" onclick="{done}">to read</button>
+                <button class="expand-dropdown-button"
+                    onclick="document.getElementById('more').hidden=false">Expand dropdown menu</button>
+                <div id="more" hidden>{options}</div></div>
+                <a href="/reviews/new?book_id={uuid}">Add review</a>"""
+        if path == "/read_instances/new":
+            selects = "".join(
+                f'<select name="new_read_instance[{part}]">'
+                + "".join(f"<option>{n}</option>" for n in numbers) + "</select>"
+                for part, numbers in (("day", range(1, 32)), ("month", range(1, 13)), ("year", range(2000, 2031)))
+            )
+            return f"""{nav}{selects}<button onclick="
+                const [d, m, y] = [...document.querySelectorAll('select')].map(s => s.value);
+                location.href = `/did?book={query["book_id"]}&finished=${{y}}-${{m}}-${{d}}`">Save</button>"""
+        if path == "/reviews/new":
+            stars = "".join(f"<option>{n}</option>" for n in range(6))
+            return f"""{nav}<select id="stars_integer">{stars}</select><div contenteditable=true>&nbsp;</div>
+                <button onclick="location.href = `/did?book={query["book_id"]}`
+                    + `&stars=${{document.querySelector('select').value}}`
+                    + `&review=${{document.querySelector('[contenteditable]').innerText}}`">Add Review</button>"""
+        return f"{nav}<p>Hi there, reader</p>"
