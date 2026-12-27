@@ -9,6 +9,17 @@
 
 ---
 
+## 💻 Mac and Windows App
+
+Not technical? There's an app for that: install it, sign in to Goodreads and StoryGraph, and click
+**Sync Now**. No Docker, no command line, and it works with two-factor authentication.
+
+**[Get the app and see how to use it](README_DESKTOP.md)**
+
+The rest of this page is about running the sync as a Docker service.
+
+---
+
 ## 🎯 What Is This?
 
 A fully automated service that keeps your Goodreads and StoryGraph libraries in sync. Set it up once, and it runs on a schedule (default: daily at 3 AM), intelligently syncing your reading data without manual intervention.
@@ -240,6 +251,7 @@ Goodreads2Storygraph/
 ├── sync/                      # Core Python package
 │   ├── main.py               # Entry point & orchestration
 │   ├── config.py             # Multi-account configuration loader
+│   ├── engine.py             # Finds and syncs what changed
 │   ├── goodreads.py          # Goodreads export automation
 │   ├── storygraph.py         # StoryGraph upload automation
 │   ├── state.py              # Hash tracking & persistence
@@ -247,6 +259,8 @@ Goodreads2Storygraph/
 │   ├── selectors.py          # Web element selectors
 │   ├── logging_setup.py      # Logging configuration
 │   └── exceptions.py         # Custom exceptions
+├── desktop/                   # Mac and Windows app
+├── packaging/                 # Installers for the app
 ├── docker/                    # Docker infrastructure
 │   ├── Dockerfile            # Container image
 │   ├── entrypoint.sh         # Startup script
@@ -314,7 +328,7 @@ For more troubleshooting, see [README_SYNC.md](README_SYNC.md#troubleshooting).
 
 ## ⚠️ Known Limitations
 
-1. **No 2FA Support** - Both accounts must have two-factor authentication disabled
+1. **No 2FA Support** - Both accounts must have two-factor authentication disabled (the desktop app doesn't need this)
 2. **CAPTCHA Risk** - Frequent automation may trigger CAPTCHA challenges
 3. **UI Changes** - Website updates may break selectors (requires updates to `sync/selectors.py`)
 4. **Terms of Service** - Automation may violate site ToS (use at your own risk)
@@ -336,6 +350,7 @@ For more troubleshooting, see [README_SYNC.md](README_SYNC.md#troubleshooting).
 ## 📚 Documentation
 
 - **[README_SYNC.md](README_SYNC.md)** - Detailed setup, configuration, and troubleshooting
+- **[README_DESKTOP.md](README_DESKTOP.md)** - The Mac and Windows app
 - **[.env.example](.env.example)** - All available configuration options
 - **[PROJECT_PLAN.md](PROJECT_PLAN.md)** - Implementation details and architecture
 
