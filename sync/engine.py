@@ -5,7 +5,7 @@ Takes a Goodreads CSV export and brings StoryGraph up to date with it.
 
 import logging
 from dataclasses import dataclass, field
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from playwright.sync_api import Browser
 from playwright.sync_api import Error as BrowserError
@@ -16,6 +16,7 @@ from .models import BookRecord
 from .state import (
     calculate_csv_hash,
     compute_delta,
+    is_date_sent,
     load_state,
     mark_book_failed,
     mark_book_synced,
@@ -79,7 +80,10 @@ def sync_csv(
     logger.info(f"{prefix} {reason}")
 
     csv_books = parse_csv_to_books(csv_path)
-    delta = compute_delta(csv_books, load_state(account.name), max_retries=config.max_retries)
+    state = load_state(account.name)
+    max_retries = config.max_retries if config.retry_failed_books else 0
+    delta = compute_delta(csv_books, state, max_retries=max_retries)
+    books = _least_recent_first(csv_books, state) if config.force_sync else delta.sync_books
     logger.info(f"{prefix} Delta: "
                 f"{len(delta.new_books)} new, "
                 f"{len(delta.changed_books)} changed, "
@@ -88,16 +92,15 @@ def sync_csv(
                 f"{len(delta.retryable_books)} retryable")
 
     result = SyncResult()
-    if not delta.has_changes and not config.force_sync:
+    if not books:
         logger.info(f"{prefix} No books to sync")
     elif config.dry_run:
-        _log_heading(logger, f"{prefix} DRY RUN: Would sync {len(delta.sync_books)} books")
-        for book in delta.sync_books[:20]:
+        _log_heading(logger, f"{prefix} DRY RUN: Would sync {len(books)} books")
+        for book in books[:20]:
             logger.info(f"{prefix}   - {book.title} by {book.author} [{book.exclusive_shelf}]")
-        if len(delta.sync_books) > 20:
-            logger.info(f"{prefix}   ... and {len(delta.sync_books) - 20} more")
+        if len(books) > 20:
+            logger.info(f"{prefix}   ... and {len(books) - 20} more")
     else:
-        books = delta.sync_books
         if config.max_sync_items and len(books) > config.max_sync_items:
             logger.info(f"{prefix} Limiting to {config.max_sync_items} books (of {len(books)})")
             books = books[:config.max_sync_items]
@@ -108,7 +111,10 @@ def sync_csv(
         )
         try:
             client.login()
-            result = _sync_books(client, books, account.name, config, logger, on_progress, should_stop)
+            result = _sync_books(
+                client, books, (state or {}).get("books", {}), account.name, config, logger,
+                on_progress, should_stop,
+            )
         finally:
             client.close()
         logger.info(f"{prefix} Sync results: {result.synced} synced, {len(result.failed)} failed")
@@ -125,9 +131,24 @@ def sync_csv(
     return result
 
 
+def _least_recent_first(csv_books: Dict[str, BookRecord], state: Optional[dict]) -> List[BookRecord]:
+    """Order every book so that a full sync which was cut short carries on where it left off."""
+    synced = (state or {}).get("books", {})
+    failed = (state or {}).get("failed_books", {})
+
+    def last_tried(book: BookRecord) -> str:
+        return max(
+            synced.get(book.book_id, {}).get("last_synced", ""),
+            failed.get(book.book_id, {}).get("last_attempt", ""),
+        )
+
+    return sorted(csv_books.values(), key=last_tried)
+
+
 def _sync_books(
     client: StoryGraphClient,
     books: List[BookRecord],
+    synced_before: Dict[str, dict],
     account_name: str,
     config: Config,
     logger: logging.Logger,
@@ -149,8 +170,13 @@ def _sync_books(
             on_progress(i, len(books), book)
 
         try:
-            client.add_book(book)
-            mark_book_synced(account_name, book.book_id, book.row_hash())
+            before = synced_before.get(book.book_id)
+            date_sent = is_date_sent(book, before)
+            if client.add_book(book, send_date=not date_sent) or date_sent:
+                date_read = book.date_read
+            else:
+                date_read = (before or {}).get("date_read", "")
+            mark_book_synced(account_name, book.book_id, book.row_hash(), date_read)
             result.synced += 1
             browser_errors = 0
         except BookNotFoundError:

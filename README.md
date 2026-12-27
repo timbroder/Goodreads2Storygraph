@@ -122,10 +122,11 @@ That's it! The service will now run automatically based on your schedule (defaul
 
 ```bash
 # Copy the example
-cp accounts.example.json /data/config/accounts.json
+mkdir -p data/config
+cp accounts.example.json data/config/accounts.json
 
 # Edit with your accounts
-nano /data/config/accounts.json
+nano data/config/accounts.json
 ```
 
 2. **Add your accounts:**
@@ -180,14 +181,14 @@ Account names must:
 
 Run a sync immediately:
 ```bash
-docker exec goodreads-sync python -m sync.main
+docker exec goodreads2storygraph-sync python -m sync.main
 ```
 
 ### View Logs
 
 ```bash
 # Real-time container logs
-docker logs -f goodreads-sync
+docker logs -f goodreads2storygraph-sync
 
 # Main sync log
 tail -f data/logs/sync.log
@@ -199,13 +200,13 @@ ls data/logs/runs/
 ### Test Without Uploading
 
 ```bash
-docker exec goodreads-sync sh -c "DRY_RUN=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "DRY_RUN=true python -m sync.main"
 ```
 
 ### Force Full Sync
 
 ```bash
-docker exec goodreads-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
 ```
 
 ---
@@ -236,7 +237,7 @@ CRON_SCHEDULE=0 6,18 * * *
 | `HEADLESS` | `false` | Hide browser window (Goodreads login has stopped working with this on) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DRY_RUN` | `false` | Test mode (no upload) |
-| `FORCE_FULL_SYNC` | `false` | Ignore change detection |
+| `FORCE_FULL_SYNC` | `false` | Sync every book again, even if nothing changed |
 
 See [`.env.example`](.env.example) for all options.
 
@@ -315,20 +316,20 @@ docker compose restart
 
 ```bash
 # Is it running?
-docker ps | grep goodreads-sync
+docker ps | grep goodreads2storygraph-sync
 
 # Is cron configured?
-docker exec goodreads-sync crontab -l
+docker exec goodreads2storygraph-sync crontab -l
 
 # Recent logs
-docker logs --tail 50 goodreads-sync
+docker logs --tail 50 goodreads2storygraph-sync
 ```
 
 ### Debug Mode
 
 Run with full logging:
 ```bash
-docker exec goodreads-sync sh -c "LOG_LEVEL=DEBUG python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "LOG_LEVEL=DEBUG python -m sync.main"
 ```
 
 ### Error Screenshots

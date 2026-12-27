@@ -109,8 +109,16 @@ def save_state(csv_hash: str, book_count: int, account_name: str,
         raise StateError(f"Failed to save state: {e}")
 
 
-def mark_book_synced(account_name: str, book_id: str, row_hash: str) -> None:
-    """Record a successful book sync in the state file."""
+def mark_book_synced(account_name: str, book_id: str, row_hash: str, date_read: str = "") -> None:
+    """
+    Record a successful book sync in the state file.
+
+    Args:
+        account_name: Account the book was synced for
+        book_id: Goodreads book ID
+        row_hash: From BookRecord.row_hash()
+        date_read: The latest read date StoryGraph has been sent, if any
+    """
     state = load_state(account_name)
     if state is None:
         state = {
@@ -127,6 +135,7 @@ def mark_book_synced(account_name: str, book_id: str, row_hash: str) -> None:
         "row_hash": row_hash,
         "last_synced": datetime.now(timezone.utc).isoformat(),
         "status": "synced",
+        "date_read": date_read,
     }
 
     # Remove from failed if it was there
@@ -139,6 +148,22 @@ def mark_book_synced(account_name: str, book_id: str, row_hash: str) -> None:
         books=state["books"],
         failed_books=state.get("failed_books", {}),
     )
+
+
+def is_date_sent(book: BookRecord, synced_book: Optional[dict]) -> bool:
+    """
+    Check whether StoryGraph already has a book's read date.
+
+    Args:
+        book: The book as it is on Goodreads now
+        synced_book: The book's entry in the state's "books", if it has one
+    """
+    if synced_book is None:
+        return False
+    if "date_read" in synced_book:
+        return synced_book["date_read"] == book.date_read
+    # Synced before dates were recorded. If nothing has changed, the date hasn't either.
+    return synced_book.get("row_hash") == book.row_hash()
 
 
 def mark_book_failed(account_name: str, book_id: str, row_hash: str, error: str) -> None:

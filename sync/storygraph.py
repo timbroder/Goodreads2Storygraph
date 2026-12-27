@@ -194,15 +194,17 @@ class StoryGraphClient:
         uuid = first_pane.get_attribute(StoryGraphSelectors.BOOK_PANE_DATA_ID)
         return uuid
 
-    def add_book(self, book: BookRecord) -> bool:
+    def add_book(self, book: BookRecord, send_date: bool = True) -> bool:
         """
         Add or update a single book on StoryGraph with full metadata.
 
         Args:
             book: BookRecord with the book's metadata
+            send_date: Whether to add the read date. StoryGraph keeps a list of reads,
+                so sending the same date again adds a second one.
 
         Returns:
-            True if successful
+            True if the read date was added
 
         Raises:
             BookNotFoundError: If book cannot be found on StoryGraph
@@ -230,16 +232,18 @@ class StoryGraphClient:
                 # With a review as well, _set_review submits both together
                 self._set_rating(uuid, book.my_rating, submit=not book.my_review)
 
-            # Step 4: Set read dates (if available and shelf is "read")
-            if book.date_read and book.exclusive_shelf == "read":
-                self._set_dates(uuid, book.date_read)
-
-            # Step 5: Set review (if non-empty)
+            # Step 4: Set review (if non-empty)
             if book.my_review:
                 self._set_review(uuid, book.my_review, book.my_rating)
 
+            # Step 5: Add read date (if available and shelf is "read"). This comes last
+            # because a book that fails is tried again, which would add the date twice.
+            date_added = False
+            if send_date and book.date_read and book.exclusive_shelf == "read":
+                date_added = self._set_dates(uuid, book.date_read)
+
             logger.info(f"Successfully synced: {book.title}")
-            return True
+            return date_added
 
         except BookSyncError:
             raise
@@ -416,7 +420,7 @@ class StoryGraphClient:
             return
 
         # Navigate to review page if we're not already there
-        if "reviews/" not in self.page.url:
+        if "reviews/" not in self.page.url or "book_reviews/" in self.page.url:
             if not self._navigate_to_review_page(uuid):
                 logger.warning(f"Could not reach review page for {uuid}")
                 return
@@ -453,10 +457,13 @@ class StoryGraphClient:
         else:
             logger.warning("Review submit button not found")
 
-    def _set_dates(self, uuid: str, date_read: str) -> None:
-        """Navigate to read history page and set finish date."""
+    def _set_dates(self, uuid: str, date_read: str) -> bool:
+        """Navigate to read history page and add a read with this finish date.
+
+        Returns True if the date was submitted.
+        """
         if not date_read:
-            return
+            return False
 
         # Parse the date (Goodreads format: YYYY/MM/DD or YYYY-MM-DD)
         try:
@@ -464,11 +471,11 @@ class StoryGraphClient:
             parts = date_read_clean.split("-")
             if len(parts) != 3:
                 logger.warning(f"Cannot parse date: {date_read}")
-                return
+                return False
             year, month, day = parts[0], str(int(parts[1])), str(int(parts[2]))
         except (ValueError, IndexError):
             logger.warning(f"Cannot parse date: {date_read}")
-            return
+            return False
 
         history_url = f"{StoryGraphSelectors.READ_INSTANCES_URL}?book_id={uuid}"
         self.page.goto(history_url)
@@ -493,10 +500,13 @@ class StoryGraphClient:
                     submit.click()
                     self.page.wait_for_timeout(1000)
                     logger.debug("Submitted read history")
+                    return True
+                logger.warning("Read history submit button not found")
             else:
                 logger.warning("Read history date fields not found")
         except Exception as e:
             logger.warning(f"Could not set read dates: {e}")
+        return False
 
     def wait_with_jitter(
         self,

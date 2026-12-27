@@ -1,5 +1,6 @@
 """Tests for the sync loop shared by the command line and the desktop app."""
 
+import json
 import logging
 
 import pytest
@@ -9,7 +10,7 @@ from sync import engine
 from sync.config import AccountConfig, Config
 from sync.exceptions import BookNotFoundError, BookSyncError, StoryGraphUploadError
 from sync.main import seed_state
-from sync.state import load_state
+from sync.state import get_state_file, load_state
 
 from .fake_sites import book, goodreads_csv
 
@@ -19,6 +20,8 @@ class FakeClient:
 
     outcomes = {}
     added = []
+    dates_added = []
+    can_add_dates = True
 
     def __init__(self, *args):
         pass
@@ -26,10 +29,14 @@ class FakeClient:
     def login(self):
         pass
 
-    def add_book(self, record):
+    def add_book(self, record, send_date=True):
         FakeClient.added.append(record.title)
         if record.title in FakeClient.outcomes:
             raise FakeClient.outcomes[record.title]
+        if send_date and record.date_read and FakeClient.can_add_dates:
+            FakeClient.dates_added.append(record.date_read)
+            return True
+        return False
 
     def wait_with_jitter(self, *args):
         pass
@@ -43,17 +50,18 @@ def fake_client(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_PATH", str(tmp_path))
     monkeypatch.setattr(engine, "StoryGraphClient", FakeClient)
     FakeClient.outcomes, FakeClient.added = {}, []
+    FakeClient.dates_added, FakeClient.can_add_dates = [], True
 
 
 @pytest.fixture
 def sync(tmp_path):
-    def run(books, **kwargs):
+    def run(books, settings=None, **kwargs):
         path = tmp_path / "library.csv"
         path.write_text(goodreads_csv(books), encoding="utf-8")
         account = AccountConfig("default", "", "", "", "")
         FakeClient.added = []
         return engine.sync_csv(
-            str(path), account, Config([account]), logging.getLogger("test"),
+            str(path), account, Config([account], **(settings or {})), logging.getLogger("test"),
             get_browser=lambda: None, **kwargs,
         )
     return run
@@ -144,3 +152,62 @@ class TestSeedState:
     def test_rejects_a_goodreads_export_given_as_the_storygraph_one(self, goodreads):
         assert seed_state(goodreads, goodreads) == 1
         assert load_state("default") is None
+
+
+FORCE = {"force_sync": True}
+
+
+def test_forcing_syncs_every_book_again(sync):
+    sync(BOOKS)
+    assert sync(BOOKS, FORCE).synced == 4
+
+
+def test_forced_sync_carries_on_where_it_was_cut_short(sync):
+    sync(BOOKS)
+    sync(BOOKS, {**FORCE, "max_sync_items": 3})
+    assert FakeClient.added == ["One", "Two", "Three"]
+    sync(BOOKS, FORCE)
+    assert FakeClient.added == ["Four", "One", "Two", "Three"]
+
+
+def test_failed_books_are_retried_only_if_asked(sync):
+    FakeClient.outcomes = {"Two": BookNotFoundError("no")}
+    sync(BOOKS)
+    sync(BOOKS, {"retry_failed_books": False})
+    assert FakeClient.added == []
+    sync(BOOKS)
+    assert FakeClient.added == ["Two"]
+
+
+def test_read_date_is_added_once(sync):
+    def dune(**changes):
+        return [book("1", "Dune", **{"Date Read": "2024/02/03", **changes})]
+
+    sync(dune())
+    sync(dune(**{"My Rating": "4"}))
+    sync(dune(), FORCE)
+    assert FakeClient.dates_added == ["2024/02/03"]
+    sync(dune(**{"Date Read": "2026/05/06"}))  # Read it again
+    assert FakeClient.dates_added == ["2024/02/03", "2026/05/06"]
+
+
+def test_read_date_that_was_not_saved_is_sent_next_time(sync):
+    dune = [book("1", "Dune", **{"Date Read": "2024/02/03"})]
+    FakeClient.can_add_dates = False
+    sync(dune)
+    FakeClient.can_add_dates = True
+    sync(dune, FORCE)
+    assert FakeClient.dates_added == ["2024/02/03"]
+
+
+def test_dates_from_before_they_were_recorded(sync, tmp_path):
+    """Records made by earlier versions don't say which date was sent."""
+    dune = [book("1", "Dune", **{"Date Read": "2024/02/03"})]
+    sync(dune)
+    path = get_state_file("default")
+    state = json.loads(path.read_text())
+    del state["books"]["1"]["date_read"]
+    path.write_text(json.dumps(state))
+    FakeClient.dates_added = []
+    sync(dune, FORCE)
+    assert FakeClient.added == ["Dune"] and FakeClient.dates_added == []
