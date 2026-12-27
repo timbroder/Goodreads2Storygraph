@@ -3,7 +3,8 @@
 # Handles logging and error capture
 
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
-RUN_LOG="/data/logs/runs/${TIMESTAMP}.log"
+# Everything the sync prints. It also writes its own logs, in sync.log and runs/.
+RUN_LOG="/data/logs/runs/${TIMESTAMP}_output.log"
 
 # Ensure logs directory exists
 mkdir -p /data/logs/runs
@@ -20,7 +21,7 @@ cd /app || {
 }
 
 # Run the sync with full output capture
-python -m sync.main 2>&1 | tee -a "$RUN_LOG" /data/logs/sync.log
+python -m sync.main 2>&1 | tee -a "$RUN_LOG"
 
 EXIT_CODE=${PIPESTATUS[0]}
 

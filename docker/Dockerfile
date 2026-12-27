@@ -35,6 +35,9 @@ COPY docker/sync_wrapper.sh /app/sync_wrapper.sh
 # Make scripts executable
 RUN chmod +x /app/entrypoint.sh /app/sync_wrapper.sh
 
+# cron only works as root. This lets pwuser start it, and it runs the sync as pwuser.
+RUN chmod u+s /usr/sbin/cron
+
 # Fix permissions for existing pwuser (UID 1000 in playwright image)
 RUN chown -R pwuser:pwuser /app /data
 

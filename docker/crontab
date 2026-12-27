@@ -8,4 +8,6 @@
 # - Weekly (Sunday):  0 3 * * 0
 # - Twice daily:      0 3,15 * * *
 
-{{CRON_SCHEDULE}} /app/sync_wrapper.sh
+# cron starts jobs with almost no environment, so use the one entrypoint.sh saved.
+SHELL=/bin/bash
+{{CRON_SCHEDULE}} source "$HOME/sync-env.sh" && /app/sync_wrapper.sh
