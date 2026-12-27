@@ -88,6 +88,26 @@ jobs:
         $test = Start-Process -Wait -PassThru "$folder\Goodreads to StoryGraph.exe" "--self-test `"$report`""
         Get-Content $report
         if ($test.ExitCode) { throw "The self-test failed: $($test.ExitCode)" }
+
+        # Update it, with a file missing to show that it really was replaced
+        $app = "Goodreads to StoryGraph"
+        $icon = "$folder\_internal\desktop\assets\icon.png"
+        Remove-Item $icon
+        $installer = Resolve-Path "dist\installers\${{ matrix.installer }}"
+        # Not -Wait, which would also wait for the updated app to close
+        (Start-Process -PassThru "$folder\$app.exe" "--install-update `"$installer`"").WaitForExit()
+        $deadline = (Get-Date).AddMinutes(3)
+        while (-not (Get-Process $app -ErrorAction SilentlyContinue)) {
+          if ((Get-Date) -gt $deadline) { throw "The app didn't open again after updating" }
+          Start-Sleep 1
+        }
+        Start-Sleep 5
+        if (-not (Get-Process $app -ErrorAction SilentlyContinue)) { throw "The updated app closed" }
+        if (-not (Test-Path $icon)) { throw "Updating didn't replace the app" }
+        "update: ok"
+        Stop-Process -Name $app -Force
+        Wait-Process -Name "Goodreads-to-StoryGraph-Windows*" -Timeout 60 -ErrorAction SilentlyContinue
+
         Start-Process -Wait "$folder\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES"
         if (Test-Path "$folder\Goodreads to StoryGraph.exe") { throw "Uninstalling left the app behind" }
 
@@ -104,7 +124,29 @@ jobs:
         "/Applications/Goodreads to StoryGraph.app/Contents/MacOS/Goodreads to StoryGraph" \
           --self-test "$RUNNER_TEMP/report.txt" || status=$?
         cat "$RUNNER_TEMP/report.txt"
-        exit $status
+        [ $status = 0 ] || exit $status
+
+        # Update it, with an extra file to show that it really was replaced
+        app="/Applications/Goodreads to StoryGraph.app"
+        program="$app/Contents/MacOS/Goodreads to StoryGraph"
+        touch "$app/Contents/Resources/old-version"
+        "$program" --install-update "$PWD/dist/installers/${{ matrix.installer }}"
+        for _ in $(seq 120); do
+          pgrep -f "$program" && break
+          sleep 1
+        done
+        sleep 5
+        pgrep -f "$program" || { echo "The app didn't open again after updating"; exit 1; }
+        test ! -e "$app/Contents/Resources/old-version"
+        codesign --verify --deep --strict "$app"
+        test -z "$(find /Applications -maxdepth 1 -name '*StoryGraph*' ! -name 'Goodreads to StoryGraph.app')"
+        echo "update: ok"
+        pkill -f "$program"
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Screenshot of ${{ matrix.name }}
+        path: ${{ runner.temp }}/report.png
 
     - uses: actions/upload-artifact@v4
       with:
@@ -123,6 +165,7 @@ jobs:
     - uses: actions/download-artifact@v4
       with:
         path: installers
+        pattern: Goodreads-to-StoryGraph-*
         merge-multiple: true
     - run: gh release create "$GITHUB_REF_NAME" installers/* --draft --generate-notes --repo "$GITHUB_REPOSITORY"
       env:

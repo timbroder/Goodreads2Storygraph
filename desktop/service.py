@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from threading import Event
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 from urllib.parse import urlparse
 
 from playwright.sync_api import Error as BrowserError
@@ -28,15 +28,19 @@ from sync.selectors import GoodreadsSelectors, StoryGraphSelectors
 from sync.state import get_state_file
 from sync.transform import validate_csv
 
+from . import passwords
 from .browsers import NoBrowserError, open_browser
+from .storage import Account
 
 logger = logging.getLogger("sync.desktop")
-
-ACCOUNT = "default"
 
 
 class BadFileError(SyncError):
     """The user picked a file that isn't the export we asked for."""
+
+
+class PasswordRejectedError(LoginRequiredError):
+    """The saved password didn't get us in. It may be wrong, or the site may want more."""
 
 
 # --- Signing in --------------------------------------------------------------------
@@ -67,10 +71,9 @@ class Site:
     is_signed_in: Callable[[Page], bool]
     user_agent: Optional[str] = None
 
-    @property
-    def session_file(self) -> Path:
+    def session_file(self, account: Account) -> Path:
         # The same file GoodreadsClient and StoryGraphClient read
-        return state_dir() / f"playwright_storage_{self.key}_{ACCOUNT}.json"
+        return state_dir() / f"playwright_storage_{self.key}_{account.id}.json"
 
 
 GOODREADS = Site(
@@ -82,14 +85,87 @@ STORYGRAPH = Site(
 SITES = (GOODREADS, STORYGRAPH)
 
 
-def sign_in(site: Site, confirmed: Event, cancelled: Event, on_download: Callable[[], None]) -> bool:
+# --- Accounts ----------------------------------------------------------------------
+
+
+def is_connected(account: Account, site: Site) -> bool:
+    """Whether we have a way in to a site, as far as we know."""
+    has_way_in = site.key in account.saved_passwords or site.session_file(account).exists()
+    return has_way_in and site.key not in account.needs_sign_in
+
+
+def is_ready(account: Account) -> bool:
+    return all(is_connected(account, site) for site in SITES)
+
+
+def set_login(account: Account, site: Site, email: str, password: str) -> None:
+    """
+    Change the email and password an account uses for a site.
+
+    Args:
+        email: Empty to forget the login
+        password: Empty to keep the saved one
+
+    Raises:
+        KeyringError: If the password could not be saved
+    """
+    old_email = account.emails.get(site.key, "")
+    if email and password:
+        passwords.save(account.id, site.key, password)
+        _add(account.saved_passwords, site.key)
+    elif not email and old_email:
+        passwords.delete(account.id, site.key)
+        _discard(account.saved_passwords, site.key)
+
+    if email != old_email:
+        # We may be signed in as someone else
+        site.session_file(account).unlink(missing_ok=True)
+        if site is STORYGRAPH and old_email:
+            history_file(account).unlink(missing_ok=True)
+    if email != old_email or password:
+        _discard(account.needs_sign_in, site.key)
+    account.emails[site.key] = email
+
+
+def forget_logins(account: Account) -> None:
+    """Delete an account's passwords and sign it out."""
+    for site in SITES:
+        passwords.delete(account.id, site.key)
+        site.session_file(account).unlink(missing_ok=True)
+    account.saved_passwords = []
+
+
+def forget_account(account: Account) -> None:
+    """Delete everything we keep for an account."""
+    forget_logins(account)
+    history_file(account).unlink(missing_ok=True)
+
+
+def _add(items: List[str], item: str) -> None:
+    if item not in items:
+        items.append(item)
+
+
+def _discard(items: List[str], item: str) -> None:
+    if item in items:
+        items.remove(item)
+
+
+def sign_in(
+    account: Account,
+    site: Site,
+    confirmed: Event,
+    cancelled: Event,
+    on_download: Callable[[], None],
+) -> bool:
     """
     Open a browser window and wait for the user to sign in to a site.
 
-    The user signs in on the site itself, so two-factor codes and CAPTCHAs work
-    and the app never sees a password. Only the resulting session is kept.
+    For people who use two-factor codes or don't want to save a password, and for
+    when a site wants to check that they're not a robot.
 
     Args:
+        account: Whose session this will be
         site: Where to sign in
         confirmed: Set when the user says they have signed in, in case we can't tell
         cancelled: Set to give up
@@ -101,7 +177,7 @@ def sign_in(site: Site, confirmed: Event, cancelled: Event, on_download: Callabl
     setup_logging()
     with sync_playwright() as playwright:
         browser = open_browser(playwright, headless=False, on_download=on_download)
-        saved = site.session_file
+        saved = site.session_file(account)
         context = browser.new_context(
             no_viewport=True,
             user_agent=site.user_agent,
@@ -143,18 +219,19 @@ class FirstSync(Enum):
 
 @dataclass
 class SyncRequest:
+    account: Account
     goodreads_csv: Optional[str] = None  # Use this export instead of downloading one
     first_sync: Optional[FirstSync] = None
     storygraph_csv: Optional[str] = None  # For FirstSync.COMPARE
 
 
-def history_file() -> Path:
+def history_file(account: Account) -> Path:
     """Records which books have been copied."""
-    return get_state_file(ACCOUNT)
+    return get_state_file(account.id)
 
 
-def has_synced_before() -> bool:
-    return history_file().exists()
+def has_synced_before(account: Account) -> bool:
+    return history_file(account).exists()
 
 
 def run_sync(
@@ -164,7 +241,7 @@ def run_sync(
     should_stop: Callable[[], bool],
 ) -> SyncResult:
     """
-    Bring StoryGraph up to date with Goodreads.
+    Bring one account's StoryGraph up to date with Goodreads.
 
     Args:
         request: What to sync and how
@@ -175,14 +252,35 @@ def run_sync(
     Raises:
         SyncError: If the sync could not finish. Use explain() to describe it.
     """
+    try:
+        return _run_sync(request, on_stage, on_progress, should_stop)
+    except (GoodreadsExportError, StoryGraphUploadError) as e:
+        # Both clients say "Login ..." when they couldn't sign in with a password
+        if str(e).startswith("Login") and not _is_interruption(e):
+            site = GOODREADS if isinstance(e, GoodreadsExportError) else STORYGRAPH
+            raise PasswordRejectedError(site.name) from e
+        raise
+
+
+def _run_sync(
+    request: SyncRequest,
+    on_stage: Callable[[str], None],
+    on_progress: Callable[[int, int, str], None],
+    should_stop: Callable[[], bool],
+) -> SyncResult:
     setup_logging()
     if request.goodreads_csv:
         _check_export(request.goodreads_csv, "Book Id", "Goodreads")
     if request.storygraph_csv:
         _check_export(request.storygraph_csv, "ISBN/UID", "StoryGraph")
 
-    account = AccountConfig(ACCOUNT, "", "", "", "")
-    config = Config([account])
+    account = request.account
+    logins = AccountConfig(account.id, *(
+        login
+        for site in SITES
+        for login in (account.emails.get(site.key, ""), _password(account, site))
+    ))
+    config = Config([logins])
 
     on_stage("Getting ready…")
     with sync_playwright() as playwright:
@@ -195,7 +293,9 @@ def run_sync(
         csv_path = request.goodreads_csv
         if not csv_path:
             on_stage("Getting your library from Goodreads. This can take a few minutes…")
-            client = GoodreadsClient(browser, "", "", ACCOUNT)
+            client = GoodreadsClient(
+                browser, logins.goodreads_email, logins.goodreads_password, account.id
+            )
             try:
                 client.login()
                 csv_path = client.export_library()
@@ -209,18 +309,22 @@ def run_sync(
         on_stage("Checking what's changed…")
         if request.first_sync in (FirstSync.ONLY_NEW, FirstSync.COMPARE):
             existing = request.storygraph_csv if request.first_sync is FirstSync.COMPARE else None
-            if seed_state(csv_path, existing, ACCOUNT) != 0:
+            if seed_state(csv_path, existing, account.id) != 0:
                 raise SyncError("Could not work out which books are already on StoryGraph")
 
         return sync_csv(
             csv_path,
-            account,
+            logins,
             config,
             logger,
             get_browser=lambda: browser,
             on_progress=lambda i, total, book: on_progress(i, total, book.title),
             should_stop=should_stop,
         )
+
+
+def _password(account: Account, site: Site) -> str:
+    return passwords.load(account.id, site.key) if site.key in account.saved_passwords else ""
 
 
 def _check_export(path: str, expected_column: str, site_name: str) -> None:
@@ -239,6 +343,7 @@ def _check_export(path: str, expected_column: str, site_name: str) -> None:
 
 # --- Explaining problems --------------------------------------------------------------
 
+_WINDOW_CLOSED = "has been closed"
 _OFFLINE_CODES = (
     "ERR_INTERNET_DISCONNECTED",
     "ERR_NAME_NOT_RESOLVED",
@@ -250,14 +355,25 @@ _OFFLINE_CODES = (
 )
 
 
+def _is_interruption(error: BaseException) -> bool:
+    """Whether something outside the sites got in the way."""
+    return any(sign in str(error) for sign in (_WINDOW_CLOSED, *_OFFLINE_CODES))
+
+
 def explain(error: BaseException) -> str:
     """Describe an error in words that help someone who isn't technical."""
     text = str(error)
     if isinstance(error, BadFileError):
         return text
+    if isinstance(error, PasswordRejectedError):
+        return (
+            f"Couldn't sign in to {error.service} with the saved password. Click Sign In to do it "
+            f"yourself, in case {error.service} wants a code. If your password has changed, click "
+            "Edit to update it."
+        )
     if isinstance(error, LoginRequiredError):
-        return f"{error.service} has signed you out. Sign in again above, then sync."
-    if "has been closed" in text:
+        return f"{error.service} has signed you out. Click Sign In, then sync again."
+    if _WINDOW_CLOSED in text:
         return (
             "The browser window was closed, so the sync stopped. The books copied so far are "
             "saved. Click Sync Now to carry on, and leave the window open this time."

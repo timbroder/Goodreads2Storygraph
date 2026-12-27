@@ -4,9 +4,10 @@ import json
 import os
 import sys
 import time
-from dataclasses import asdict, dataclass, field, fields
+import uuid
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from sync.paths import artifacts_dir, data_root, logs_dir
 
@@ -51,11 +52,29 @@ def remove_old_files(now: Optional[float] = None) -> None:
 
 
 @dataclass
-class Settings:
-    auto_sync: bool = False
+class Account:
+    """One person's Goodreads and StoryGraph accounts. Passwords are kept elsewhere."""
+
+    id: str  # Used in file names, and never shown
+    name: str
+    emails: Dict[str, str] = field(default_factory=dict)  # By site key
+    saved_passwords: List[str] = field(default_factory=list)  # Site keys
+    needs_sign_in: List[str] = field(default_factory=list)  # Sites that turned us away
     last_attempt: float = 0
     last_success: float = 0
-    signed_out: List[str] = field(default_factory=list)  # Sites that ended our session
+
+    def is_sync_due(self, now: float) -> bool:
+        """Whether an automatic sync should start now."""
+        return (
+            now - self.last_success >= AUTO_SYNC_INTERVAL
+            and now - self.last_attempt >= RETRY_INTERVAL
+        )
+
+
+@dataclass
+class Settings:
+    auto_sync: bool = False
+    accounts: List[Account] = field(default_factory=list)
 
     @staticmethod
     def _path() -> Path:
@@ -65,9 +84,11 @@ class Settings:
     def load(cls) -> "Settings":
         try:
             data = json.loads(cls._path().read_text(encoding="utf-8"))
-            known = {f.name for f in fields(cls)}
-            return cls(**{k: v for k, v in data.items() if k in known})
-        except (OSError, ValueError, AttributeError):
+            return cls(
+                auto_sync=data["auto_sync"],
+                accounts=[Account(**account) for account in data["accounts"]],
+            )
+        except (OSError, ValueError, KeyError, TypeError):
             return cls()
 
     def save(self) -> None:
@@ -75,10 +96,7 @@ class Settings:
         tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
         tmp.replace(self._path())
 
-    def is_sync_due(self, now: float) -> bool:
-        """Whether an automatic sync should start now."""
-        return (
-            self.auto_sync
-            and now - self.last_success >= AUTO_SYNC_INTERVAL
-            and now - self.last_attempt >= RETRY_INTERVAL
-        )
+    def add_account(self, name: str) -> Account:
+        account = Account(id=uuid.uuid4().hex, name=name)
+        self.accounts.append(account)
+        return account

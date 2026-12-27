@@ -44,11 +44,23 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#AppName}.exe"; Description: "Open {#AppName}"; Flags: nowait postinstall skipifsilent
+; Open the new version after the app has updated itself. See desktop/updater.py.
+Filename: "{app}\{#AppName}.exe"; Flags: nowait; Check: IsUpdate
+
+[Code]
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
+end;
+
+[UninstallRun]
+; Delete saved passwords and sign the user out
+Filename: "{app}\{#AppName}.exe"; Parameters: "--forget-logins"; RunOnceId: "ForgetLogins"
 
 [UninstallDelete]
-; Sign the user out and remove the downloaded browser. The record of which books
-; were copied stays, so that reinstalling doesn't copy them all again.
-Type: files; Name: "{localappdata}\{#AppName}\state\playwright_storage_*.json"
+; The record of which books were copied stays, so that reinstalling doesn't copy
+; them all again
 Type: filesandordirs; Name: "{localappdata}\{#AppName}\browsers"
+Type: filesandordirs; Name: "{localappdata}\{#AppName}\updates"
 Type: filesandordirs; Name: "{localappdata}\{#AppName}\artifacts"
 Type: filesandordirs; Name: "{localappdata}\{#AppName}\logs"

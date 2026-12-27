@@ -3,26 +3,23 @@
 import logging
 import time
 from functools import partial
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
-from PySide6.QtCore import QDateTime, QLocale, QStandardPaths, Qt, QTimer, QUrl, Signal
+from keyring.errors import KeyringError
+from PySide6.QtCore import QDateTime, QLocale, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDialog,
-    QDialogButtonBox,
-    QFileDialog,
     QFrame,
     QGridLayout,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
-    QListWidget,
     QMainWindow,
     QMessageBox,
     QProgressBar,
     QPushButton,
-    QRadioButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -32,31 +29,76 @@ from sync.exceptions import LoginRequiredError
 from sync.models import BookRecord
 from sync.paths import logs_dir
 
-from . import APP_NAME, REPO_URL, __version__, service
+from . import APP_NAME, REPO_URL, __version__, passwords, service, updater
 from .autostart import AutostartError, set_autostart
-from .service import GOODREADS, SITES, STORYGRAPH, FirstSync, Site, SyncRequest
-from .storage import Settings
-from .worker import Worker
+from .dialogs import AccountDialog, FailedBooksDialog, FirstSyncDialog, choose_csv
+from .service import GOODREADS, SITES, STORYGRAPH, Site, SyncRequest
+from .storage import DAY, Account, Settings
+from .worker import UpdateWorker, Worker
 
 logger = logging.getLogger("sync.desktop")
 
 CHECK_SCHEDULE_EVERY_MS = 10 * 60 * 1000
 
+Outcome = Union[SyncResult, Exception]
+
 
 class SiteRow:
-    """One line of the window: a site, whether we're signed in, and a button."""
+    """One site on an account's card: whether we can get in, and a button."""
 
     def __init__(self, grid: QGridLayout, row: int, site: Site):
-        self.name = QLabel(f"<b>{site.name}</b>")
         self.status = QLabel()
         self.status.setWordWrap(True)
         self.confirm = QPushButton("I've signed in")
-        self.confirm.hide()
         self.button = QPushButton()
-        grid.addWidget(self.name, row, 0)
+        grid.addWidget(QLabel(site.name), row, 0)
         grid.addWidget(self.status, row, 1)
         grid.addWidget(self.confirm, row, 2)
         grid.addWidget(self.button, row, 3)
+
+
+class AccountCard(QFrame):
+    def __init__(self, account: Account):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.account = account
+        grid = QGridLayout(self)
+        grid.setContentsMargins(16, 12, 16, 12)
+        grid.setColumnStretch(1, 1)
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+
+        self.name = QLabel()
+        self.name.setTextFormat(Qt.TextFormat.PlainText)
+        font = self.name.font()
+        font.setBold(True)
+        self.name.setFont(font)
+        self.last_synced = QLabel()
+        self.last_synced.setEnabled(False)
+        self.edit = QPushButton("Edit…")
+        heading = QHBoxLayout()
+        heading.setSpacing(10)
+        heading.addWidget(self.name)
+        heading.addWidget(self.last_synced)
+        heading.addStretch(1)
+        grid.addLayout(heading, 0, 0, 1, 3)
+        grid.addWidget(self.edit, 0, 3)
+        self.rows = {site.key: SiteRow(grid, i, site) for i, site in enumerate(SITES, 1)}
+
+
+class UpdateBanner(QFrame):
+    """Offers a new version."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.text = QLabel()
+        self.text.setWordWrap(True)
+        self.button = QPushButton("Update Now")
+        layout = QHBoxLayout(self)
+        layout.addWidget(self.text, 1)
+        layout.addWidget(self.button)
+        self.hide()
 
 
 class MainWindow(QMainWindow):
@@ -64,6 +106,8 @@ class MainWindow(QMainWindow):
     notify = Signal(str, str)
     # The user closed the window and nothing needs it to keep running
     closed_for_good = Signal()
+    # An update is waiting for the app to close
+    quit_for_update = Signal()
 
     def __init__(self, settings: Settings, can_hide: bool):
         """
@@ -75,32 +119,46 @@ class MainWindow(QMainWindow):
         self.settings = settings
         self.quitting = False
         self._can_hide = can_hide
-        self._signing_in: Optional[Site] = None
-        self._sync_started = 0.0
+        self._signing_in: Optional[Tuple[Account, Site]] = None
+        self._syncing: Optional[Account] = None
         self._first_book_started = 0.0
         self._automatic = False
         self._told_about_hiding = False
-        self._failed: List[Tuple[BookRecord, str]] = []
+        self._outcomes: List[Tuple[Account, Outcome]] = []
+        self._update: Optional[updater.Update] = None
+        self._updating = False
+        self._last_update_check = 0.0
+        self._asked_for_update_check = False
 
         self.worker = Worker(self)
         self.worker.stage.connect(self._on_stage)
         self.worker.progress.connect(self._on_progress)
         self.worker.sign_in_done.connect(self._on_sign_in_done)
+        self.worker.account_started.connect(self._on_account_started)
+        self.worker.account_done.connect(self._on_account_done)
         self.worker.sync_done.connect(self._on_sync_done)
-        self.worker.failed.connect(self._on_failed)
+        self.update_worker = UpdateWorker(self)
+        self.update_worker.checked.connect(self._on_update_checked)
+        self.update_worker.progress.connect(self._on_update_progress)
+        self.update_worker.installing.connect(self.quit_for_update)
+        self.update_worker.failed.connect(self._on_update_failed)
 
         self.setWindowTitle(APP_NAME)
+        self.cards: Dict[str, AccountCard] = {}
         self._build()
         self._build_menus()
-        self._refresh()
+        self._rebuild_cards()
 
         self._schedule = QTimer(self)
-        self._schedule.timeout.connect(self.sync_if_due)
+        self._schedule.timeout.connect(self.do_scheduled_work)
         self._schedule.start(CHECK_SCHEDULE_EVERY_MS)
 
     # --- Layout ---------------------------------------------------------------------
 
     def _build(self) -> None:
+        self.banner = UpdateBanner()
+        self.banner.button.clicked.connect(self._update_clicked)
+
         title = QLabel(APP_NAME)
         font = title.font()
         font.setPointSizeF(font.pointSizeF() * 1.7)
@@ -112,16 +170,24 @@ class MainWindow(QMainWindow):
         )
         intro.setWordWrap(True)
 
-        grid = QGridLayout()
-        grid.setColumnStretch(1, 1)
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(10)
-        self.rows: Dict[str, SiteRow] = {}
-        for i, site in enumerate(SITES):
-            row = SiteRow(grid, i, site)
-            row.button.clicked.connect(partial(self._sign_in_clicked, site))
-            row.confirm.clicked.connect(self.worker.confirm_sign_in)
-            self.rows[site.key] = row
+        self._card_layout = QVBoxLayout()
+        self._card_layout.setContentsMargins(0, 0, 0, 0)
+        self._card_layout.setSpacing(10)
+        self.add_button = QPushButton("Add Account…")
+        self.add_button.clicked.connect(self._add_account)
+        card_list = QWidget()
+        list_layout = QVBoxLayout(card_list)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(10)
+        list_layout.addLayout(self._card_layout)
+        list_layout.addWidget(self.add_button, alignment=Qt.AlignmentFlag.AlignLeft)
+        list_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(card_list)
+        scroll.setMinimumHeight(150)
 
         self.sync_button = QPushButton("Sync Now")
         self.sync_button.setDefault(True)
@@ -138,6 +204,7 @@ class MainWindow(QMainWindow):
         self.progress.setTextVisible(False)
         self.message = QLabel()
         self.message.setWordWrap(True)
+        self.message.setTextFormat(Qt.TextFormat.PlainText)
         self.message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.message.setAlignment(Qt.AlignmentFlag.AlignTop)
         self.message.setMinimumHeight(self.fontMetrics().lineSpacing() * 5)
@@ -153,18 +220,17 @@ class MainWindow(QMainWindow):
         auto_hint.setEnabled(False)
 
         layout = QVBoxLayout()
-        layout.setContentsMargins(28, 24, 28, 20)
+        layout.setContentsMargins(28, 20, 28, 20)
         layout.setSpacing(12)
+        layout.addWidget(self.banner)
         layout.addWidget(title)
         layout.addWidget(intro)
-        layout.addWidget(_line())
-        layout.addLayout(grid)
+        layout.addWidget(scroll, 1)
         layout.addWidget(_line())
         layout.addLayout(buttons)
         layout.addWidget(self.progress)
         layout.addWidget(self.message)
         layout.addWidget(self.failed_button, alignment=Qt.AlignmentFlag.AlignLeft)
-        layout.addStretch(1)
         layout.addWidget(self.auto_sync)
         layout.addSpacing(-8)  # Keep the hint with its checkbox
         layout.addWidget(auto_hint)
@@ -172,18 +238,20 @@ class MainWindow(QMainWindow):
         body = QWidget()
         body.setLayout(layout)
         self.setCentralWidget(body)
-        self.setMinimumSize(560, 500)  # Room for everything that can appear
+        self.setMinimumSize(600, 560)
+        self.resize(600, 680)
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu("File")
         self.sync_file_action = QAction("Sync from a Goodreads Export File…", self)
         self.sync_file_action.triggered.connect(self._sync_file_clicked)
         file_menu.addAction(self.sync_file_action)
-        self.start_over_action = QAction("Start Over…", self)
-        self.start_over_action.triggered.connect(self._start_over)
-        file_menu.addAction(self.start_over_action)
 
         help_menu = self.menuBar().addMenu("Help")
+        self.check_updates_action = QAction("Check for Updates", self)
+        self.check_updates_action.triggered.connect(self._check_for_updates_clicked)
+        self.check_updates_action.setVisible(updater.can_update())
+        help_menu.addAction(self.check_updates_action)
         logs = QAction("Open Logs Folder", self)
         logs.triggered.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs_dir().resolve())))
@@ -197,112 +265,197 @@ class MainWindow(QMainWindow):
         about.triggered.connect(self._show_about)
         help_menu.addAction(about)
 
-    def _is_connected(self, site: Site) -> bool:
-        return site.session_file.exists() and site.key not in self.settings.signed_out
-
-    @property
-    def _ready(self) -> bool:
-        return all(self._is_connected(site) for site in SITES)
+    def _rebuild_cards(self) -> None:
+        while item := self._card_layout.takeAt(0):
+            if item.widget():
+                item.widget().deleteLater()
+        self.cards = {}
+        for account in self.settings.accounts:
+            card = AccountCard(account)
+            card.edit.clicked.connect(partial(self._edit_account, account))
+            for site in SITES:
+                row = card.rows[site.key]
+                row.button.clicked.connect(partial(self._sign_in_clicked, account, site))
+                row.confirm.clicked.connect(self.worker.confirm_sign_in)
+            self.cards[account.id] = card
+            self._card_layout.addWidget(card)
+        self._refresh()
 
     def _refresh(self) -> None:
         """Make the window match what the app is doing."""
-        busy = self.worker.busy
-        syncing = busy and not self._signing_in
+        busy = self.worker.busy or self._updating
+        syncing = self.worker.busy and not self._signing_in
 
+        for account in self.settings.accounts:
+            self._refresh_card(self.cards[account.id], busy)
+
+        ready = [account for account in self.settings.accounts if service.is_ready(account)]
+        self.add_button.setEnabled(not busy)
+        self.sync_button.setEnabled(bool(ready) and not busy)
+        self.sync_file_action.setEnabled(bool(self._accounts_for_file()) and not busy)
+        self.stop_button.setVisible(syncing)
+        self.stop_button.setEnabled(True)
+        self.progress.setVisible(syncing)
+        self.failed_button.setVisible(bool(self._failed_books()) and not syncing)
+        self.banner.button.setEnabled(not busy)
+        if not busy and not self.message.text():
+            if not self.settings.accounts:
+                self.message.setText("Add an account to get started.")
+            elif not ready:
+                self.message.setText("Sign in to both sites to get started.")
+            else:
+                self.message.setText("Ready to sync.")
+
+    def _refresh_card(self, card: AccountCard, busy: bool) -> None:
+        account = card.account
+        card.name.setText(account.name)
+        card.last_synced.setText(
+            f"Last synced {_format_time(account.last_success)}" if account.last_success else ""
+        )
+        card.edit.setEnabled(not busy)
         for site in SITES:
-            row = self.rows[site.key]
-            connected = self._is_connected(site)
-            waiting = self._signing_in is site
+            row = card.rows[site.key]
+            waiting = self._signing_in == (account, site)
+            signed_in = site.session_file(account).exists()
             if waiting:
                 row.status.setText(
                     "Sign in using the browser window that opens. If it offers to keep you "
                     "signed in, say yes."
                 )
                 row.button.setText("Cancel")
-            elif connected:
+            elif site.key in account.needs_sign_in:
+                row.status.setText("Needs you to sign in")
+                row.button.setText("Sign In")
+            elif signed_in:
                 row.status.setText("✓ Signed in")
                 row.button.setText("Sign In Again")
+            elif site.key in account.saved_passwords:
+                row.status.setText("✓ Password saved")
+                row.button.setText("Sign In")
             else:
-                signed_out = site.key in self.settings.signed_out
-                row.status.setText("Signed out" if signed_out else "Not signed in")
+                row.status.setText("Not signed in")
                 row.button.setText("Sign In")
             row.confirm.setVisible(waiting)
             row.button.setEnabled(waiting or not busy)
 
-        self.sync_button.setEnabled(self._ready and not busy)
-        self.sync_file_action.setEnabled(self._is_connected(STORYGRAPH) and not busy)
-        self.start_over_action.setEnabled(not busy)
-        self.stop_button.setVisible(syncing)
-        self.stop_button.setEnabled(True)
-        self.progress.setVisible(syncing)
-        self.failed_button.setVisible(bool(self._failed) and not syncing)
-        if not busy and not self.message.text():
-            self.message.setText(self._resting_message())
+    def _show_message(self, text: str) -> None:
+        self.message.setText(text)
+        self._refresh()
 
-    def _resting_message(self) -> str:
-        if not self._ready:
-            return "Sign in to both sites to get started."
-        if self.settings.last_success:
-            when = QDateTime.fromSecsSinceEpoch(int(self.settings.last_success))
-            return f"Last synced {QLocale().toString(when, QLocale.FormatType.ShortFormat)}."
-        return "Ready to sync."
+    # --- Accounts ---------------------------------------------------------------------
+
+    def _add_account(self) -> None:
+        dialog = AccountDialog(self, None, [a.name for a in self.settings.accounts])
+        if dialog.exec():
+            account = self.settings.add_account(dialog.name.text().strip())
+            self._save_logins(account, dialog)
+
+    def _edit_account(self, account: Account) -> None:
+        others = [a.name for a in self.settings.accounts if a is not account]
+        dialog = AccountDialog(self, account, others)
+        if dialog.exec():
+            account.name = dialog.name.text().strip()
+            self._save_logins(account, dialog)
+        elif dialog.remove_requested:
+            self.settings.accounts.remove(account)
+            self.settings.save()
+            service.forget_account(account)
+            self._outcomes = []
+            self.message.clear()
+            self._rebuild_cards()
+
+    def _save_logins(self, account: Account, dialog: AccountDialog) -> None:
+        try:
+            for site in SITES:
+                service.set_login(account, site, *dialog.logins[site.key].values)
+        except KeyringError as e:
+            logger.exception(f"Could not save a password: {e}")
+            QMessageBox.warning(
+                self,
+                APP_NAME,
+                f"Couldn't save the password in {passwords.STORE_NAME}. "
+                "You can still click Sign In to use a browser window instead.",
+            )
+        self.settings.save()
+        self.message.clear()
+        self._rebuild_cards()
 
     # --- Signing in -------------------------------------------------------------------
 
-    def _sign_in_clicked(self, site: Site) -> None:
+    def _sign_in_clicked(self, account: Account, site: Site) -> None:
         if self._signing_in:
             self.worker.stop()
             return
-        self._signing_in = site
+        self._signing_in = (account, site)
         self.message.clear()
-        self.worker.sign_in(site)
+        self.worker.sign_in(account, site)
         self._refresh()
 
-    def _on_sign_in_done(self, site: Site, signed_in: bool) -> None:
-        if signed_in and site.key in self.settings.signed_out:
-            self.settings.signed_out.remove(site.key)
-            self.settings.save()
-        self._finish_job("")
-        if signed_in:
+    def _on_sign_in_done(
+        self, account: Account, site: Site, outcome: Union[bool, Exception]
+    ) -> None:
+        self._signing_in = None
+        self.worker.wait(30)  # It has reported back, so this is only a moment
+        if isinstance(outcome, Exception):
+            self._show_message(service.explain(outcome))
+            return
+        if outcome:
+            if site.key in account.needs_sign_in:
+                account.needs_sign_in.remove(site.key)
+                self.settings.save()
             self.show()
             self.raise_()
             self.activateWindow()
+        self._show_message("")
 
     # --- Syncing ------------------------------------------------------------------------
 
     def _sync_clicked(self) -> None:
-        self._start_sync(SyncRequest())
+        self._start_sync([SyncRequest(a) for a in self.settings.accounts if service.is_ready(a)])
+
+    def _accounts_for_file(self) -> List[Account]:
+        return [a for a in self.settings.accounts if service.is_connected(a, STORYGRAPH)]
 
     def _sync_file_clicked(self) -> None:
-        path = _choose_csv(self, "Choose your Goodreads export")
-        if path:
-            self._start_sync(SyncRequest(goodreads_csv=path))
-
-    def sync_if_due(self) -> None:
-        """Start an automatic sync if it's time for one."""
-        if (
-            not self.worker.busy
-            and self._ready
-            and service.has_synced_before()
-            and self.settings.is_sync_due(time.time())
-        ):
-            logger.info("Starting the daily sync")
-            self._start_sync(SyncRequest(), automatic=True)
-
-    def _start_sync(self, request: SyncRequest, automatic: bool = False) -> None:
-        if not service.has_synced_before():
-            dialog = FirstSyncDialog(self)
-            if dialog.exec() != QDialog.DialogCode.Accepted:
+        accounts = self._accounts_for_file()
+        account = accounts[0]
+        if len(accounts) > 1:
+            names = [a.name for a in accounts]
+            name, ok = QInputDialog.getItem(self, APP_NAME, "Whose export is it?", names, 0, False)
+            if not ok:
                 return
-            request.first_sync = dialog.choice
-            request.storygraph_csv = dialog.storygraph_csv
+            account = accounts[names.index(name)]
+        path = choose_csv(self, f"Choose the Goodreads export for {account.name}")
+        if path:
+            self._start_sync([SyncRequest(account, goodreads_csv=path)])
+
+    def do_scheduled_work(self) -> None:
+        """Start an automatic sync or look for updates, if it's time to."""
+        now = time.time()
+        if updater.can_update() and now - self._last_update_check >= DAY:
+            self._check_for_updates()
+        if not self.settings.auto_sync or self.worker.busy or self._updating:
+            return
+        due = [
+            SyncRequest(a) for a in self.settings.accounts
+            if service.is_ready(a) and service.has_synced_before(a) and a.is_sync_due(now)
+        ]
+        if due:
+            logger.info(f"Starting the daily sync for {len(due)} accounts")
+            self._start_sync(due, automatic=True)
+
+    def _start_sync(self, requests: List[SyncRequest], automatic: bool = False) -> None:
+        for request in requests:
+            if not service.has_synced_before(request.account):
+                dialog = FirstSyncDialog(self, request.account)
+                if not dialog.exec():
+                    return
+                request.first_sync = dialog.choice
+                request.storygraph_csv = dialog.storygraph_csv
 
         self._automatic = automatic
-        self._failed = []
-        self._sync_started = self.settings.last_attempt = time.time()
-        self.settings.save()
-        self.progress.setRange(0, 0)
-        self.worker.sync(request)
+        self._outcomes = []
+        self.worker.sync(requests)
         self._refresh()
 
     def _stop_clicked(self) -> None:
@@ -310,15 +463,25 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.message.setText("Stopping after this step…")
 
+    def _on_account_started(self, account: Account) -> None:
+        self._syncing = account
+        account.last_attempt = time.time()
+        self.settings.save()
+        self.progress.setRange(0, 0)
+
     def _on_stage(self, text: str) -> None:
-        self.message.setText(text)
+        self.message.setText(self._with_name(self._syncing, text))
+
+    def _with_name(self, account: Optional[Account], text: str) -> str:
+        """Say whose books we mean, if it could be more than one person's."""
+        return f"{account.name}: {text}" if account and len(self.settings.accounts) > 1 else text
 
     def _on_progress(self, position: int, total: int, title: str) -> None:
         if position == 1:
             self._first_book_started = time.monotonic()
         self.progress.setRange(0, total)
         self.progress.setValue(position - 1)
-        text = f"Copying book {position} of {total}: {title}"
+        text = self._with_name(self._syncing, f"Copying book {position} of {total}: {title}")
         if position > 3:
             each = (time.monotonic() - self._first_book_started) / (position - 1)
             text += f"\n{_describe_time_left(each * (total - position + 1))}"
@@ -331,37 +494,105 @@ class MainWindow(QMainWindow):
         if self.stop_button.isEnabled():
             self.message.setText(text)
 
-    def _on_sync_done(self, result: SyncResult) -> None:
-        self._failed = result.failed
-        if not result.stopped:
-            self.settings.last_success = self._sync_started
-            self.settings.save()
-        message = describe_result(result)
-        self._finish_job(message)
-        if self.isHidden() and (result.synced or result.failed):
-            self.notify.emit("Sync finished", message)
+    def _on_account_done(self, account: Account, outcome: Outcome) -> None:
+        self._outcomes.append((account, outcome))
+        if isinstance(outcome, SyncResult) and not outcome.stopped:
+            account.last_success = account.last_attempt
+        elif isinstance(outcome, LoginRequiredError):
+            site = GOODREADS if outcome.service == GOODREADS.name else STORYGRAPH
+            if site.key not in account.needs_sign_in:
+                account.needs_sign_in.append(site.key)
+        self.settings.save()
 
-    def _on_failed(self, error: Exception) -> None:
-        if isinstance(error, LoginRequiredError):
-            site = GOODREADS if error.service == GOODREADS.name else STORYGRAPH
-            if site.key not in self.settings.signed_out:
-                self.settings.signed_out.append(site.key)
-                self.settings.save()
-        message = service.explain(error)
-        needs_user = isinstance(error, LoginRequiredError)
-        self._finish_job(message)
-        # An automatic sync that couldn't connect will try again by itself
-        if self.isHidden() and (needs_user or not self._automatic):
-            self.notify.emit("Sync didn't finish", message)
-
-    def _finish_job(self, message: str) -> None:
-        self._signing_in = None
+    def _on_sync_done(self) -> None:
+        self._syncing = None
         self.worker.wait(30)  # It has reported back, so this is only a moment
-        self.message.setText(message)
-        self._refresh()
+        message = "\n".join(
+            self._with_name(account, describe_outcome(outcome)) for account, outcome in self._outcomes
+        )
+        self._show_message(message)
+        if self.isHidden() and any(self._is_news(outcome) for _, outcome in self._outcomes):
+            finished = all(isinstance(outcome, SyncResult) for _, outcome in self._outcomes)
+            self.notify.emit("Sync finished" if finished else "Sync didn't finish", message)
+
+    def _is_news(self, outcome: Outcome) -> bool:
+        """Whether an outcome is worth a notification."""
+        if isinstance(outcome, SyncResult):
+            return bool(outcome.synced or outcome.failed)
+        # An automatic sync that couldn't connect will try again by itself
+        return isinstance(outcome, LoginRequiredError) or not self._automatic
+
+    def _failed_books(self) -> List[Tuple[BookRecord, str]]:
+        return [
+            failure for _, outcome in self._outcomes if isinstance(outcome, SyncResult)
+            for failure in outcome.failed
+        ]
 
     def _show_failed(self) -> None:
-        FailedBooksDialog(self, self._failed).exec()
+        FailedBooksDialog(self, self._failed_books()).exec()
+
+    # --- Updating -----------------------------------------------------------------------
+
+    def _check_for_updates_clicked(self) -> None:
+        self._asked_for_update_check = True
+        self._check_for_updates()
+
+    def _check_for_updates(self) -> None:
+        if not self.update_worker.busy:
+            self._last_update_check = time.time()
+            self.update_worker.check()
+
+    def _on_update_checked(self, outcome: Union[updater.Update, Exception, None]) -> None:
+        asked, self._asked_for_update_check = self._asked_for_update_check, False
+        if isinstance(outcome, updater.Update):
+            is_new = outcome != self._update
+            self._update = outcome
+            self.banner.text.setText(f"Version {outcome.version} is ready to install.")
+            self.banner.button.setText("Update Now")
+            self.banner.show()
+            if is_new and self.isHidden():
+                self.notify.emit(
+                    "Update available", f"Click here, then Update Now to get version {outcome.version}."
+                )
+        elif asked:
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "Couldn't check for updates. Check your internet connection, then try again."
+                if outcome else f"You have the latest version, {__version__}.",
+            )
+        self._refresh()
+
+    def _update_clicked(self) -> None:
+        self._updating = True
+        self.banner.text.setText("Downloading the update…")
+        self.update_worker.install(self._update)
+        self._refresh()
+
+    def _on_update_progress(self, percent: int) -> None:
+        self.banner.text.setText(
+            f"Downloading the update… {percent}%" if percent < 100
+            else "Installing the update. The app will close and open again."
+        )
+
+    def _on_update_failed(self, error: Exception) -> None:
+        self._updating = False
+        self.banner.text.setText(
+            str(error) if isinstance(error, updater.UpdateError)
+            else "Couldn't download the update. Check your internet connection, then try again."
+        )
+        self.banner.button.setText("Try Again")
+        self._refresh()
+
+    def show_update_was_blocked(self) -> None:
+        """Explain why the old version is still here."""
+        QMessageBox.warning(
+            self,
+            APP_NAME,
+            "Your Mac didn't let the app replace itself, so you still have the old version.\n\n"
+            "Go to System Settings > Privacy & Security > App Management, turn on "
+            f"{APP_NAME}, then update again.",
+        )
 
     # --- Settings -------------------------------------------------------------------------
 
@@ -380,26 +611,6 @@ class MainWindow(QMainWindow):
             return
         self.settings.auto_sync = enabled
         self.settings.save()
-
-    def _start_over(self) -> None:
-        answer = QMessageBox.question(
-            self,
-            "Start over?",
-            "This signs you out of both sites and forgets which books have been copied. "
-            "Your books on Goodreads and StoryGraph are not changed.",
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if answer != QMessageBox.StandardButton.Ok:
-            return
-        for path in [site.session_file for site in SITES] + [service.history_file()]:
-            path.unlink(missing_ok=True)
-        self.settings.signed_out = []
-        self.settings.last_attempt = self.settings.last_success = 0
-        self.settings.save()
-        self._failed = []
-        self.message.clear()
-        self._refresh()
 
     def _show_about(self) -> None:
         QMessageBox.about(
@@ -429,120 +640,19 @@ class MainWindow(QMainWindow):
             )
 
 
-class FirstSyncDialog(QDialog):
-    """Asks what's already on StoryGraph, so books aren't copied twice."""
-
-    def __init__(self, parent: Optional[QWidget] = None):
-        super().__init__(parent)
-        self.setWindowTitle("Before your first sync")
-        self.storygraph_csv: Optional[str] = None
-
-        layout = QVBoxLayout(self)
-        layout.setSpacing(8)
-        question = QLabel("<b>Which books are already in your StoryGraph library?</b>")
-        layout.addWidget(question)
-
-        self._options: Dict[FirstSync, QRadioButton] = {}
-        self._add_option(
-            layout, FirstSync.COPY_ALL, "None of them",
-            "Copies everything. Allow around half a minute per book; you can stop and "
-            "carry on whenever you like.",
-        )
-        self._add_option(
-            layout, FirstSync.ONLY_NEW, "All of them",
-            "Leaves what's there alone and only copies changes you make on Goodreads from now on.",
-        )
-        self._add_option(
-            layout, FirstSync.COMPARE, "Some of them",
-            "Copies only the missing books. To find them, the app needs your StoryGraph export: "
-            '<a href="https://app.thestorygraph.com/user-export">get it from StoryGraph</a>, '
-            "then choose the file here.",
-        )
-
-        self._file_button = QPushButton("Choose StoryGraph Export…")
-        self._file_button.clicked.connect(self._choose_file)
-        file_row = QHBoxLayout()
-        file_row.setContentsMargins(24, 0, 0, 0)
-        file_row.addWidget(self._file_button)
-        self._file_name = QLabel()
-        file_row.addWidget(self._file_name, 1)
-        layout.addLayout(file_row)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self._start = buttons.addButton("Start Sync", QDialogButtonBox.ButtonRole.AcceptRole)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addSpacing(8)
-        layout.addWidget(buttons)
-        self.setMinimumWidth(500)
-        self._refresh()
-
-    @property
-    def choice(self) -> Optional[FirstSync]:
-        return next((c for c, button in self._options.items() if button.isChecked()), None)
-
-    def _add_option(self, layout: QVBoxLayout, choice: FirstSync, label: str, hint: str) -> None:
-        button = QRadioButton(label)
-        button.toggled.connect(self._refresh)
-        self._options[choice] = button
-        description = QLabel(hint)
-        description.setWordWrap(True)
-        description.setIndent(24)
-        description.setOpenExternalLinks(True)
-        layout.addSpacing(6)
-        layout.addWidget(button)
-        layout.addWidget(description)
-
-    def _choose_file(self) -> None:
-        path = _choose_csv(self, "Choose your StoryGraph export")
-        if path:
-            self.storygraph_csv = path
-            self._file_name.setText(Path(path).name)
-            self._refresh()
-
-    def _refresh(self) -> None:
-        if not hasattr(self, "_start"):
-            return  # Still being built
-        comparing = self.choice is FirstSync.COMPARE
-        self._file_button.setEnabled(comparing)
-        self._start.setEnabled(
-            self.choice is not None and (not comparing or self.storygraph_csv is not None)
-        )
-
-
-class FailedBooksDialog(QDialog):
-    def __init__(self, parent: QWidget, failed: List[Tuple[BookRecord, str]]):
-        super().__init__(parent)
-        self.setWindowTitle("Books that weren't copied")
-        layout = QVBoxLayout(self)
-        intro = QLabel(
-            "You can add these to StoryGraph yourself. The app will also try them again the "
-            "next few times you sync."
-        )
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
-        books = QListWidget()
-        for book, reason in failed:
-            why = "couldn't find it on StoryGraph" if reason == "not found" else "StoryGraph had a problem"
-            books.addItem(f"{book.title} by {book.author} ({why})")
-        layout.addWidget(books)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.resize(520, 360)
-
-
-def describe_result(result: SyncResult) -> str:
-    """Sum up a finished sync in a sentence or two."""
-    if not result.synced and not result.failed and not result.skipped:
-        return "Stopped." if result.stopped else "StoryGraph is already up to date."
-    parts = [f"{_count(result.synced)} copied to StoryGraph."]
-    if result.failed:
-        parts.append(f"{_count(len(result.failed))} couldn't be copied.")
-    if result.stopped:
+def describe_outcome(outcome: Outcome) -> str:
+    """Sum up how a sync went in a sentence or two."""
+    if isinstance(outcome, Exception):
+        return service.explain(outcome)
+    if not outcome.synced and not outcome.failed and not outcome.skipped:
+        return "Stopped." if outcome.stopped else "StoryGraph is already up to date."
+    parts = [f"{_count(outcome.synced)} copied to StoryGraph."]
+    if outcome.failed:
+        parts.append(f"{_count(len(outcome.failed))} couldn't be copied.")
+    if outcome.stopped:
         parts.append("Click Sync Now to carry on with the rest.")
-    elif result.skipped:
-        parts.append(f"{_count(result.skipped)} didn't load and will be tried again next time.")
+    elif outcome.skipped:
+        parts.append(f"{_count(outcome.skipped)} didn't load and will be tried again next time.")
     return " ".join(parts)
 
 
@@ -560,10 +670,9 @@ def _describe_time_left(seconds: float) -> str:
     return f"About {hours} hour{'' if hours == 1 else 's'} left."
 
 
-def _choose_csv(parent: QWidget, title: str) -> str:
-    downloads = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
-    path, _ = QFileDialog.getOpenFileName(parent, title, downloads, "Export files (*.csv)")
-    return path
+def _format_time(timestamp: float) -> str:
+    when = QDateTime.fromSecsSinceEpoch(int(timestamp))
+    return QLocale().toString(when, QLocale.FormatType.ShortFormat)
 
 
 def _line() -> QFrame:

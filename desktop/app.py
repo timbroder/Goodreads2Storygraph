@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 from typing import List, Optional
 
+import requests
 from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QAction, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -16,10 +17,11 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from sync.logging_setup import setup_logging
 from sync.paths import data_root
 
-from . import APP_NAME, __version__
+from . import APP_NAME, __version__, passwords, updater
 from .autostart import set_autostart
 from .browsers import use_private_browser_folder
-from .storage import Settings, prepare_data_dir, remove_old_files
+from .service import forget_logins
+from .storage import Account, Settings, prepare_data_dir, remove_old_files
 from .window import MainWindow
 
 logger = logging.getLogger("sync.desktop")
@@ -83,6 +85,7 @@ class Controller(QObject):
         has_tray = QSystemTrayIcon.isSystemTrayAvailable()
         self.window = MainWindow(settings, can_hide=has_tray)
         self.window.closed_for_good.connect(self.quit)
+        self.window.quit_for_update.connect(self.quit)
         app.quit_requested.connect(self._allow_quit)
         app.aboutToQuit.connect(self._stop_worker)
 
@@ -136,14 +139,31 @@ class Controller(QObject):
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog=APP_NAME)
     parser.add_argument("--background", action="store_true", help="start without showing the window")
+    # Used by the update script that desktop/updater.py runs on a Mac
+    parser.add_argument("--update-failed", action="store_true", help=argparse.SUPPRESS)
+    # Used by packaging/windows/installer.iss when uninstalling
+    parser.add_argument("--forget-logins", action="store_true", help=argparse.SUPPRESS)
+    # Used by .github/workflows/desktop.yml
     parser.add_argument("--self-test", metavar="REPORT", help=argparse.SUPPRESS)
+    parser.add_argument("--install-update", metavar="INSTALLER", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     prepare_data_dir()
     if getattr(sys, "frozen", False):
         use_private_browser_folder()
+        passwords.use_system_store()
     if args.self_test:
         return self_test(Path(args.self_test))
+    if args.forget_logins:
+        settings = Settings.load()
+        for account in settings.accounts:
+            forget_logins(account)
+        settings.save()
+        return 0
+    if args.install_update:
+        setup_logging()
+        updater.install(Path(args.install_update))
+        return 0
 
     app = App(sys.argv[:1])
     app.setApplicationName(APP_NAME)
@@ -165,17 +185,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             set_autostart(True)  # The app may have been moved since last time
         except Exception as e:
             logger.warning(f"Could not set up opening at login: {e}")
-        controller.window.sync_if_due()
+    controller.window.do_scheduled_work()
     if not args.background:
         controller.show_window()
+    if args.update_failed:
+        controller.window.show_update_was_blocked()
     return app.exec()
 
 
 def self_test(report: Path) -> int:
     """Check that a packaged copy of the app works, for the build to run.
 
-    Opens the window and a web page, using both an installed browser and a
-    downloaded one. The app has no console, so the outcome goes in a file.
+    Opens the window, saves a password, and opens a web page in both an installed
+    browser and a downloaded one. The app has no console, so the outcome goes in a
+    file, with a picture of the window next to it.
     """
     from playwright.sync_api import sync_playwright
 
@@ -185,12 +208,28 @@ def self_test(report: Path) -> int:
     lines = [f"{APP_NAME} {__version__}"]
     try:
         app = App(sys.argv[:1])
-        controller = Controller(app, Settings())
+        example = Account("example", "Example", saved_passwords=["goodreads", "storygraph"])
+        controller = Controller(app, Settings(accounts=[example]))
         controller.show_window()
         app.processEvents()
+        controller.window.grab().save(str(report.with_suffix(".png")))
         if app.windowIcon().availableSizes() == []:
             raise RuntimeError("The icon is missing")
         lines.append("window: ok")
+
+        passwords.save("self-test", "goodreads", "pässword")
+        if passwords.load("self-test", "goodreads") != "pässword":
+            raise RuntimeError("The password didn't come back")
+        passwords.delete("self-test", "goodreads")
+        if passwords.load("self-test", "goodreads"):
+            raise RuntimeError("The password wasn't deleted")
+        lines.append("passwords: ok")
+
+        try:
+            updater.find_update()
+        except requests.HTTPError:
+            pass  # GitHub limits how often build machines can ask, but we did reach it
+        lines.append("update check: ok")
 
         for name, installed in (("installed browser", INSTALLED_BROWSERS), ("downloaded browser", ())):
             with sync_playwright() as playwright:

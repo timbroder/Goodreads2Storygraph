@@ -35,11 +35,13 @@ class FakeSites:
         self.books = books
         self.missing_from_storygraph = set()  # Book Ids
         self.sign_in_automatically = True
+        self.password = None  # Set to make sign-in pages ask for this password
         self.signed_out = set()  # Sites that ignore their session cookie
         self.offline = False
         self.browsers_opened_hidden = []  # For each browser, whether it was headless
         self.close_window_on = None  # Hostname whose window the user closes on arrival
         self.actions = []  # What was done on StoryGraph, in order
+        self.used_by = []  # Who did each of them
 
     def serve(self, context):
         """Answer every request made from a browser context."""
@@ -67,6 +69,15 @@ class FakeSites:
             return route.fulfill(**body)
         route.fulfill(content_type="text/html; charset=utf-8", body=f"<!doctype html><body>{body}")
 
+    def _password_page(self, cookie, email_field, password_field):
+        return f"""<input name="{email_field}"><input name="{password_field}" type="password">
+            <button type="submit" onclick="go()">Sign in</button><script>
+            function go() {{
+                const [email, password] = [...document.querySelectorAll('input')].map(i => i.value);
+                if (password !== {self.password!r}) return document.body.append('Wrong password');
+                document.cookie = "{cookie}=" + email + "; path=/; max-age=9999"; location.href = "/";
+            }}</script>"""
+
     def _sign_in_page(self, cookie):
         auto = "setTimeout(go, 300)" if self.sign_in_automatically else ""
         return f"""<h1>Sign in</h1><button onclick="go()">Sign in</button><script>
@@ -76,7 +87,11 @@ class FakeSites:
     # --- Goodreads --------------------------------------------------------------------
 
     def _goodreads(self, path, query, cookies):
-        signed_in = "gr_session=1" in cookies and "goodreads" not in self.signed_out
+        signed_in = "gr_session=" in cookies and "goodreads" not in self.signed_out
+        if path == "/user/sign_in" and self.password:
+            return '<a href="/ap/signin">Sign in with email</a>'
+        if path == "/ap/signin":
+            return self._password_page("gr_session", "email", "password")
         if path == "/user/sign_in":
             return self._sign_in_page("gr_session")
         if path == "/review/import" and signed_in:
@@ -97,14 +112,17 @@ class FakeSites:
     # --- StoryGraph ---------------------------------------------------------------------
 
     def _storygraph(self, path, query, cookies):
+        if path == "/users/sign_in" and self.password:
+            return self._password_page("sg_session", "user[email]", "user[password]")
         if path == "/users/sign_in":
             return self._sign_in_page("sg_session")
-        if "sg_session=1" not in cookies or "storygraph" in self.signed_out:
+        if "sg_session=" not in cookies or "storygraph" in self.signed_out:
             return "<h1>Welcome to The StoryGraph</h1>"
         nav = '<a href="/users/sign_out">Sign out</a>'
 
         if path == "/did":
             self.actions.append(query)
+            self.used_by.append(cookies.split("sg_session=")[1].split(";")[0])
             return nav
         if path == "/browse":
             found = [

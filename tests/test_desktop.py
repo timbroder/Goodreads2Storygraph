@@ -8,15 +8,18 @@ from threading import Event
 
 import pytest
 
+keyring = pytest.importorskip("keyring", reason="needs requirements-desktop.txt")
 pytest.importorskip("PySide6", reason="needs requirements-desktop.txt")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from keyring.backend import KeyringBackend
+from keyring.errors import KeyringError, PasswordDeleteError
 from playwright.sync_api import Page
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 
-from desktop import autostart, browsers, service, storage, window
+from desktop import autostart, browsers, dialogs, passwords, service, storage, updater, window
 from desktop.service import GOODREADS, STORYGRAPH, FirstSync, SyncRequest, explain
-from desktop.storage import DAY, Settings
+from desktop.storage import DAY, Account, Settings
 from sync import browser as sync_browser
 from sync.config import Config
 from sync.engine import SyncResult
@@ -36,6 +39,37 @@ LIBRARY = [
 def data_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_PATH", str(tmp_path / "data"))
     return storage.prepare_data_dir()
+
+
+@pytest.fixture(autouse=True)
+def password_store():
+    """Keep test passwords out of the real Keychain or Credential Manager."""
+
+    class MemoryKeyring(KeyringBackend):
+        priority = 1
+
+        def __init__(self):
+            super().__init__()
+            self.passwords = {}
+
+        def set_password(self, service, username, password):
+            self.passwords[username] = password
+
+        def get_password(self, service, username):
+            return self.passwords.get(username)
+
+        def delete_password(self, service, username):
+            if self.passwords.pop(username, None) is None:
+                raise PasswordDeleteError()
+
+    store = MemoryKeyring()
+    keyring.set_keyring(store)
+    return store.passwords
+
+
+@pytest.fixture
+def account():
+    return Account(id="a1", name="Tim")
 
 
 @pytest.fixture
@@ -71,8 +105,11 @@ def app():
 
 
 @pytest.fixture
-def main_window(app):
-    win = window.MainWindow(Settings.load(), can_hide=True)
+def main_window(app, account):
+    """The window, with one account that hasn't signed in anywhere."""
+    settings = Settings(accounts=[account])
+    settings.save()
+    win = window.MainWindow(settings, can_hide=True)
     win.show()
     yield win
     win.worker.stop()
@@ -89,10 +126,32 @@ def wait_until(condition, seconds=90):
         time.sleep(0.01)
 
 
+def row_for(win, site, account_id="a1"):
+    return win.cards[account_id].rows[site.key]
+
+
 def sign_in_to_both(win):
     for site in (GOODREADS, STORYGRAPH):
-        win.rows[site.key].button.click()
+        row_for(win, site).button.click()
         wait_until(lambda: win._signing_in is None)
+
+
+def sync_and_wait(win):
+    win.sync_button.click()
+    wait_until(lambda: not win.worker.busy and not win.stop_button.isVisible())
+
+
+def fill_in_account(monkeypatch, name, **logins):
+    """Answer the next account dialog. Logins are (email, password) by site key."""
+    def answer(dialog):
+        dialog.name.setText(name)
+        for key, (email, password) in logins.items():
+            dialog.logins[key].email.setText(email)
+            dialog.logins[key].password.setText(password)
+        assert dialog.save_button.isEnabled()
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(window.AccountDialog, "exec", answer)
 
 
 def answer_first_sync(monkeypatch, choice, storygraph_csv=None):
@@ -105,9 +164,9 @@ def answer_first_sync(monkeypatch, choice, storygraph_csv=None):
     monkeypatch.setattr(window.FirstSyncDialog, "exec", answer)
 
 
-def do_sync(**request):
+def do_sync(account, **request):
     return service.run_sync(
-        SyncRequest(**request), on_stage=lambda s: None, on_progress=lambda *a: None, should_stop=lambda: False
+        SyncRequest(account, **request), on_stage=lambda s: None, on_progress=lambda *a: None, should_stop=lambda: False
     )
 
 
@@ -119,7 +178,7 @@ class TestWholeApp:
         assert not main_window.sync_button.isEnabled()
 
         sign_in_to_both(main_window)
-        assert main_window.rows["goodreads"].status.text() == "✓ Signed in"
+        assert row_for(main_window, GOODREADS).status.text() == "✓ Signed in"
         assert main_window.sync_button.isEnabled()
 
         main_window.sync_button.click()
@@ -139,8 +198,7 @@ class TestWholeApp:
         # The next sync has nothing to do except retry the one that failed
         sites.actions.clear()
         sites.missing_from_storygraph = set()
-        main_window.sync_button.click()
-        wait_until(lambda: main_window.sync_button.isEnabled())
+        sync_and_wait(main_window)
         assert main_window.message.text() == "1 book copied to StoryGraph."
         assert sites.actions == [{"book": "uuid-3", "shelf": "currently reading"}]
 
@@ -148,21 +206,20 @@ class TestWholeApp:
         answer_first_sync(monkeypatch, FirstSync.COPY_ALL)
         sign_in_to_both(main_window)
         sites.signed_out = {"goodreads"}
-        main_window.sync_button.click()
-        wait_until(lambda: not main_window.stop_button.isVisible())
+        sync_and_wait(main_window)
 
         assert "Goodreads has signed you out" in main_window.message.text()
-        assert main_window.rows["goodreads"].status.text() == "Signed out"
+        assert row_for(main_window, GOODREADS).status.text() == "Needs you to sign in"
         assert not main_window.sync_button.isEnabled()
 
         sites.signed_out = set()
-        main_window.rows["goodreads"].button.click()
+        row_for(main_window, GOODREADS).button.click()
         wait_until(lambda: main_window._signing_in is None)
         assert main_window.sync_button.isEnabled()
 
     def test_cancel_signing_in(self, main_window, sites):
         sites.sign_in_automatically = False
-        row = main_window.rows["goodreads"]
+        row = row_for(main_window, GOODREADS)
         row.button.click()
         assert row.button.text() == "Cancel"
         row.button.click()
@@ -172,54 +229,92 @@ class TestWholeApp:
     def test_user_can_say_they_have_signed_in(self, main_window, sites):
         """A way forward if a site changes so that we can't recognise being signed in."""
         sites.sign_in_automatically = False
-        row = main_window.rows["storygraph"]
+        row = row_for(main_window, STORYGRAPH)
         row.button.click()
         assert row.confirm.isVisible()
         row.confirm.click()
         wait_until(lambda: main_window._signing_in is None)
         assert row.status.text() == "✓ Signed in"
 
+    def test_accounts_with_passwords_are_kept_apart(self, main_window, sites, monkeypatch):
+        sites.password = "hunter2"
+        answer_first_sync(monkeypatch, FirstSync.COPY_ALL)
+        main_window.settings.accounts.clear()
+        for name in ("Ana", "Ben"):
+            login = (f"{name.lower()}@example.com", "hunter2")
+            fill_in_account(monkeypatch, name, goodreads=login, storygraph=login)
+            main_window.add_button.click()
+        ana, ben = Settings.load().accounts
+        assert row_for(main_window, GOODREADS, ana.id).status.text() == "✓ Password saved"
+        assert "hunter2" not in (storage.data_root() / "settings.json").read_text()
+
+        sync_and_wait(main_window)
+        assert main_window.message.text() == (
+            "Ana: 3 books copied to StoryGraph.\nBen: 3 books copied to StoryGraph."
+        )
+        half = len(sites.used_by) // 2
+        assert half and sites.used_by == ["ana@example.com"] * half + ["ben@example.com"] * half
+        assert row_for(main_window, STORYGRAPH, ben.id).status.text() == "✓ Signed in"
+
+    def test_changed_password(self, main_window, sites, monkeypatch):
+        sites.password = "new"
+        answer_first_sync(monkeypatch, FirstSync.COPY_ALL)
+        fill_in_account(
+            monkeypatch, "Tim", goodreads=("t@example.com", "old"), storygraph=("t@example.com", "new")
+        )
+        main_window.cards["a1"].edit.click()
+        sync_and_wait(main_window)
+        assert main_window.message.text().startswith(
+            "Couldn't sign in to Goodreads with the saved password."
+        )
+        assert row_for(main_window, GOODREADS).status.text() == "Needs you to sign in"
+        assert not main_window.sync_button.isEnabled()
+
+        fill_in_account(monkeypatch, "Tim", goodreads=("t@example.com", "new"))
+        main_window.cards["a1"].edit.click()
+        sync_and_wait(main_window)
+        assert main_window.message.text() == "3 books copied to StoryGraph."
+
     def test_offline(self, main_window, sites, monkeypatch):
         answer_first_sync(monkeypatch, FirstSync.COPY_ALL)
         sign_in_to_both(main_window)
         sites.offline = True
-        main_window.sync_button.click()
-        wait_until(lambda: main_window.sync_button.isEnabled())
+        sync_and_wait(main_window)
         assert "Check your internet connection" in main_window.message.text()
 
-    def test_rating_without_a_review_is_saved(self, sites):
+    def test_rating_without_a_review_is_saved(self, account, sites):
         sites.books = [book("7", "Middlemarch", **{"My Rating": "4"})]
         for site in (GOODREADS, STORYGRAPH):
-            assert service.sign_in(site, Event(), Event(), on_download=lambda: None)
-        do_sync(first_sync=FirstSync.COPY_ALL)
+            assert service.sign_in(account, site, Event(), Event(), on_download=lambda: None)
+        do_sync(account, first_sync=FirstSync.COPY_ALL)
         assert {"book": "uuid-7", "shelf": "read"} in sites.actions
         assert [a["stars"] for a in sites.actions if "stars" in a] == ["4"]
 
     @pytest.mark.parametrize("site_name", ["www.goodreads.com", "app.thestorygraph.com"])
-    def test_closing_the_browser_window_is_not_mistaken_for_being_signed_out(self, sites, site_name):
+    def test_closing_the_browser_window_is_not_mistaken_for_being_signed_out(self, account, sites, site_name):
         for site in (GOODREADS, STORYGRAPH):
-            assert service.sign_in(site, Event(), Event(), on_download=lambda: None)
+            assert service.sign_in(account, site, Event(), Event(), on_download=lambda: None)
         sites.close_window_on = site_name
         with pytest.raises(SyncError) as error:
-            do_sync(first_sync=FirstSync.COPY_ALL)
+            do_sync(account, first_sync=FirstSync.COPY_ALL)
         assert "window was closed" in explain(error.value)
 
-    def test_only_new_changes(self, sites):
+    def test_only_new_changes(self, account, sites):
         for site in (GOODREADS, STORYGRAPH):
-            assert service.sign_in(site, Event(), Event(), on_download=lambda: None)
-        assert do_sync(first_sync=FirstSync.ONLY_NEW) == SyncResult()
+            assert service.sign_in(account, site, Event(), Event(), on_download=lambda: None)
+        assert do_sync(account, first_sync=FirstSync.ONLY_NEW) == SyncResult()
         assert sites.actions == []
         sites.books[1] = book("2", "Emma", shelf="read")
-        assert do_sync().synced == 1
+        assert do_sync(account).synced == 1
         assert sites.actions == [{"book": "uuid-2", "shelf": "read"}]
 
-    def test_from_files(self, sites, tmp_path):
-        assert service.sign_in(STORYGRAPH, Event(), Event(), on_download=lambda: None)
+    def test_from_files(self, account, sites, tmp_path):
+        assert service.sign_in(account, STORYGRAPH, Event(), Event(), on_download=lambda: None)
         goodreads, storygraph = tmp_path / "goodreads.csv", tmp_path / "storygraph.csv"
         goodreads.write_text(goodreads_csv(LIBRARY), encoding="utf-8")
         storygraph.write_text("Title,Authors,ISBN/UID\nDune,A. Writer,\n", encoding="utf-8")
         result = do_sync(
-            goodreads_csv=str(goodreads), first_sync=FirstSync.COMPARE, storygraph_csv=str(storygraph)
+            account, goodreads_csv=str(goodreads), first_sync=FirstSync.COMPARE, storygraph_csv=str(storygraph)
         )
         assert result.synced == 2
         assert {a["book"] for a in sites.actions} == {"uuid-2", "uuid-3"}
@@ -240,16 +335,44 @@ class TestWindow:
         main_window.close()
         assert closed
 
-    def test_start_over_forgets_everything(self, main_window, monkeypatch):
-        files = [GOODREADS.session_file, STORYGRAPH.session_file, service.history_file()]
-        for path in files:
-            path.write_text("{}")
-        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Ok)
-        main_window.start_over_action.trigger()
-        assert not any(path.exists() for path in files)
+    def test_one_account_failing_does_not_stop_the_others(self, main_window, monkeypatch):
+        def run_sync(request, **callbacks):
+            if request.account.name == "Tim":
+                raise service.PasswordRejectedError("StoryGraph")
+            return SyncResult(synced=2)
 
-    def test_first_sync_needs_a_file_to_compare(self, main_window):
-        dialog = window.FirstSyncDialog(main_window)
+        monkeypatch.setattr(service, "run_sync", run_sync)
+        tim, ana = main_window.settings.accounts[0], main_window.settings.add_account("Ana")
+        for ready in (tim, ana):
+            ready.saved_passwords = ["goodreads", "storygraph"]
+            service.history_file(ready).write_text("{}")
+        main_window._rebuild_cards()
+        sync_and_wait(main_window)
+        first, second = main_window.message.text().split("\n")
+        assert first.startswith("Tim: Couldn't sign in to StoryGraph")
+        assert second == "Ana: 2 books copied to StoryGraph."
+        assert tim.needs_sign_in == ["storygraph"] and not tim.last_success and ana.last_success
+
+    def test_daily_sync_covers_only_accounts_that_are_due(self, main_window, monkeypatch):
+        synced = []
+        monkeypatch.setattr(main_window.worker, "sync", synced.extend)
+        for name in ("Due", "Just synced", "New", "Signed out"):
+            added = main_window.settings.add_account(name)
+            added.saved_passwords = ["goodreads", "storygraph"]
+            if name != "New":
+                service.history_file(added).write_text("{}")
+        main_window.settings.accounts[2].last_success = time.time()
+        main_window.settings.accounts[4].needs_sign_in = ["goodreads"]
+        main_window._rebuild_cards()
+
+        main_window.do_scheduled_work()
+        assert synced == []
+        main_window.auto_sync.setChecked(True)
+        main_window.do_scheduled_work()
+        assert [request.account.name for request in synced] == ["Due"]
+
+    def test_first_sync_needs_a_file_to_compare(self, main_window, account):
+        dialog = window.FirstSyncDialog(main_window, account)
         assert not dialog._start.isEnabled()
         dialog._options[FirstSync.COPY_ALL].setChecked(True)
         assert dialog._start.isEnabled()
@@ -262,25 +385,150 @@ class TestWindow:
         (SyncResult(synced=1), "1 book copied to StoryGraph."),
         (SyncResult(synced=5, stopped=True), "5 books copied to StoryGraph. Click Sync Now to carry on with the rest."),
     ])
-    def test_describe_result(self, result, expected):
-        assert window.describe_result(result) == expected
+    def test_describe_outcome(self, result, expected):
+        assert window.describe_outcome(result) == expected
+
+
+class TestAccounts:
+    def test_dialog_needs_a_new_name_and_whole_logins(self, main_window):
+        dialog = dialogs.AccountDialog(main_window, None, ["Tim"])
+        goodreads = dialog.logins["goodreads"]
+        assert not dialog.save_button.isEnabled()
+        dialog.name.setText("tim")
+        assert not dialog.save_button.isEnabled()  # Taken
+        dialog.name.setText("Sam")
+        assert dialog.save_button.isEnabled()  # Will sign in by hand
+        goodreads.email.setText("sam@example.com")
+        assert not dialog.save_button.isEnabled()
+        goodreads.password.setText("x")
+        assert dialog.save_button.isEnabled()
+
+    def test_saved_password_is_kept_only_for_the_same_email(self, main_window, account):
+        service.set_login(account, GOODREADS, "tim@example.com", "x")
+        dialog = dialogs.AccountDialog(main_window, account, [])
+        assert dialog.save_button.isEnabled()
+        assert dialog.logins["goodreads"].values == ("tim@example.com", "")  # Never shown
+        dialog.logins["goodreads"].email.setText("sam@example.com")
+        assert not dialog.save_button.isEnabled()
+
+    def test_changing_login(self, account, password_store):
+        session = STORYGRAPH.session_file(account)
+        service.set_login(account, STORYGRAPH, "old@example.com", "x")
+        session.write_text("{}")
+        service.history_file(account).write_text("{}")
+        account.needs_sign_in = ["storygraph"]
+
+        service.set_login(account, STORYGRAPH, "old@example.com", "")  # Nothing changed
+        assert session.exists() and account.needs_sign_in and password_store == {"a1/storygraph": "x"}
+        service.set_login(account, STORYGRAPH, "new@example.com", "y")  # Someone else's library
+        assert not session.exists() and not service.history_file(account).exists()
+        assert service.is_connected(account, STORYGRAPH)
+        service.set_login(account, STORYGRAPH, "", "")
+        assert password_store == {} and not service.is_connected(account, STORYGRAPH)
+
+    def test_removing_an_account_forgets_everything(self, main_window, account, password_store, monkeypatch):
+        service.set_login(account, GOODREADS, "tim@example.com", "x")
+        files = [STORYGRAPH.session_file(account), service.history_file(account)]
+        for path in files:
+            path.write_text("{}")
+        monkeypatch.setattr(QMessageBox, "question", lambda *a: QMessageBox.StandardButton.Ok)
+        monkeypatch.setattr(window.AccountDialog, "exec", lambda dialog: dialog._remove() or 0)
+        main_window.cards["a1"].edit.click()
+        assert password_store == {} and not any(path.exists() for path in files)
+        assert Settings.load().accounts == [] and main_window.cards == {}
+
+    def test_password_store_not_working(self, main_window, monkeypatch):
+        def refuse(*args):
+            raise KeyringError("no")
+        warnings = []
+        monkeypatch.setattr(passwords, "save", refuse)
+        monkeypatch.setattr(QMessageBox, "warning", lambda *a: warnings.append(a[2]))
+        fill_in_account(monkeypatch, "Sam", goodreads=("sam@example.com", "x"))
+        main_window.add_button.click()
+        assert "Couldn't save the password" in warnings[0]
+        assert Settings.load().accounts[1].saved_passwords == []
+
+
+class TestUpdating:
+    UPDATE = updater.Update("9.9.9", "https://example.com/app", "abc")
+
+    @pytest.fixture
+    def informed(self, monkeypatch):
+        """What the app has said in message boxes."""
+        messages = []
+        monkeypatch.setattr(QMessageBox, "information", lambda *a: messages.append(a[2]))
+        return messages
+
+    def check(self, win, monkeypatch, outcome):
+        def find_update():
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        done = []
+        monkeypatch.setattr(updater, "find_update", find_update)
+        win.update_worker.checked.connect(lambda _: done.append(True))
+        win.check_updates_action.trigger()
+        wait_until(lambda: done, 10)
+
+    def test_one_click_installs_and_closes(self, main_window, informed, monkeypatch, tmp_path):
+        installed, closing = [], []
+        monkeypatch.setattr(updater, "download", lambda update, on_progress: tmp_path / update.version)
+        monkeypatch.setattr(updater, "install", installed.append)
+        main_window.quit_for_update.connect(lambda: closing.append(True))
+        assert main_window.banner.isHidden()
+        self.check(main_window, monkeypatch, self.UPDATE)
+        assert main_window.banner.text.text() == "Version 9.9.9 is ready to install."
+        assert informed == []
+
+        main_window.banner.button.click()
+        assert not main_window.banner.button.isEnabled()
+        wait_until(lambda: closing, 10)
+        assert installed == [tmp_path / "9.9.9"]
+
+    def test_failure_can_be_tried_again(self, main_window, monkeypatch):
+        def fail(*args):
+            raise updater.UpdateError("Move the app first.")
+
+        monkeypatch.setattr(updater, "download", fail)
+        self.check(main_window, monkeypatch, self.UPDATE)
+        main_window.banner.button.click()
+        wait_until(lambda: main_window.banner.button.text() == "Try Again", 10)
+        assert main_window.banner.text.text() == "Move the app first."
+        assert main_window.banner.button.isEnabled() and main_window.add_button.isEnabled()
+
+    @pytest.mark.parametrize("outcome,expected", [
+        (None, "You have the latest version"), (OSError("offline"), "Couldn't check for updates"),
+    ])
+    def test_nothing_to_install(self, main_window, informed, monkeypatch, outcome, expected):
+        self.check(main_window, monkeypatch, outcome)
+        assert informed[0].startswith(expected) and main_window.banner.isHidden()
+
+    def test_hidden_app_notifies_once(self, main_window, monkeypatch):
+        notices = []
+        main_window.notify.connect(lambda title, text: notices.append(title))
+        main_window.hide()
+        self.check(main_window, monkeypatch, self.UPDATE)
+        self.check(main_window, monkeypatch, self.UPDATE)
+        assert notices == ["Update available"]
 
 
 class TestStorage:
     def test_settings_survive_restart_and_damage(self, data_dir):
-        Settings(auto_sync=True, last_success=5, signed_out=["goodreads"]).save()
-        assert Settings.load() == Settings(auto_sync=True, last_success=5, signed_out=["goodreads"])
+        settings = Settings(auto_sync=True, accounts=[Account("a1", "Tim", {"goodreads": "t@example.com"})])
+        settings.save()
+        assert Settings.load() == settings
         (data_dir / "settings.json").write_text("{oops")
         assert Settings.load() == Settings()
 
-    @pytest.mark.parametrize("settings,due", [
-        (Settings(auto_sync=False), False),
-        (Settings(auto_sync=True, last_success=100 * DAY - DAY, last_attempt=100 * DAY - DAY), True),
-        (Settings(auto_sync=True, last_success=100 * DAY - 60, last_attempt=100 * DAY - 60), False),
-        (Settings(auto_sync=True, last_success=90 * DAY, last_attempt=100 * DAY - 60), False),
+    @pytest.mark.parametrize("last_success,last_attempt,due", [
+        (100 * DAY - DAY, 100 * DAY - DAY, True),
+        (100 * DAY - 60, 100 * DAY - 60, False),
+        (90 * DAY, 100 * DAY - 60, False),
     ])
-    def test_is_sync_due(self, settings, due):
-        assert settings.is_sync_due(100 * DAY) is due
+    def test_is_sync_due(self, account, last_success, last_attempt, due):
+        account.last_success, account.last_attempt = last_success, last_attempt
+        assert account.is_sync_due(100 * DAY) is due
 
     def test_old_files_are_removed(self, data_dir):
         old, new = data_dir / "artifacts" / "old.csv", data_dir / "artifacts" / "new.csv"
@@ -310,11 +558,11 @@ class TestExplain:
     def test_messages(self, error, expected):
         assert expected in explain(error)
 
-    def test_wrong_file(self, tmp_path):
+    def test_wrong_file(self, account, tmp_path):
         path = tmp_path / "photo.csv"
         path.write_bytes(b"\xff\xd8\xff not a csv")
         with pytest.raises(service.BadFileError, match="doesn't look like a Goodreads export"):
-            do_sync(goodreads_csv=str(path))
+            do_sync(account, goodreads_csv=str(path))
 
 
 class TestAutostart:
