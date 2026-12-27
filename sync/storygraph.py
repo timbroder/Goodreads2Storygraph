@@ -214,7 +214,8 @@ class StoryGraphClient:
 
             # Step 3: Set rating (if non-zero)
             if book.my_rating > 0:
-                self._set_rating(uuid, book.my_rating)
+                # With a review as well, _set_review submits both together
+                self._set_rating(uuid, book.my_rating, submit=not book.my_review)
 
             # Step 4: Set read dates (if available and shelf is "read")
             if book.date_read and book.exclusive_shelf == "read":
@@ -310,9 +311,13 @@ class StoryGraphClient:
                         expand_btn.click()
                         self.page.wait_for_timeout(500)
 
-                        # Try multiple naming patterns
+                        # Try multiple naming patterns. Match the whole label, because
+                        # "read" is also part of "to read" and "currently reading".
                         for pattern in [target, f'Mark as {target}', f'Mark book as {target}']:
-                            option = self.page.locator(f'button.read-status-button:has-text("{pattern}"):visible').first
+                            label = re.compile(rf"^\s*{re.escape(pattern)}\s*$", re.IGNORECASE)
+                            option = self.page.locator(
+                                'button.read-status-button:visible'
+                            ).filter(has_text=label).first
                             try:
                                 if option.count() > 0:
                                     option.click()
@@ -367,8 +372,8 @@ class StoryGraphClient:
             return False
         return "reviews/" in self.page.url
 
-    def _set_rating(self, uuid: str, rating: int) -> None:
-        """Navigate to review page and set star rating.
+    def _set_rating(self, uuid: str, rating: int, submit: bool = True) -> None:
+        """Navigate to review page and set star rating, submitting it unless told not to.
 
         If a review already exists (StoryGraph redirects to /book_reviews/),
         skip — don't overwrite existing ratings.
@@ -385,6 +390,8 @@ class StoryGraphClient:
             if int_select.count() > 0:
                 int_select.select_option(str(rating))
                 logger.debug(f"Set rating to {rating}")
+                if submit:
+                    self._submit_review()
             else:
                 logger.debug(f"Rating select not found — review may already exist")
         except Exception as e:
@@ -419,14 +426,19 @@ class StoryGraphClient:
                 logger.warning("Review editor not found")
                 return
 
-            # Submit the review
-            submit = self.page.locator(StoryGraphSelectors.REVIEW_SUBMIT).first
-            if submit.count() > 0:
-                submit.click()
-                self.page.wait_for_timeout(2000)
-                logger.debug("Submitted review")
+            self._submit_review()
         except Exception as e:
             logger.warning(f"Could not set review: {e}")
+
+    def _submit_review(self) -> None:
+        """Submit the review form, which holds both the rating and the review text."""
+        submit = self.page.locator(StoryGraphSelectors.REVIEW_SUBMIT).first
+        if submit.count() > 0:
+            submit.click()
+            self.page.wait_for_timeout(2000)
+            logger.debug("Submitted review")
+        else:
+            logger.warning("Review submit button not found")
 
     def _set_dates(self, uuid: str, date_read: str) -> None:
         """Navigate to read history page and set finish date."""
