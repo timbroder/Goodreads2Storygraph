@@ -25,10 +25,14 @@ The app isn't registered with Microsoft or Apple yet, so your computer will warn
 
 ### Your first sync
 
-1. Click **Sign In** next to Goodreads. A browser window opens. Sign in the way you normally do. The
-   window closes by itself when you're done. If it stays open, click **I've signed in** in the app.
-2. Do the same for StoryGraph.
-3. Click **Sync Now** and say which books are already on StoryGraph.
+1. Click **Add Account**. Give it a name, then enter the email and password for Goodreads and for
+   StoryGraph.
+2. Click **Sync Now** and say which books are already on StoryGraph.
+
+If you use two-factor codes, sign in with Apple, or don't want to save a password, leave the email and
+password empty. Then click **Sign In** next to each site and sign in the way you normally do, in the
+browser window that opens. The window closes by itself when you're done. If it stays open, click
+**I've signed in** in the app.
 
 Copying takes around half a minute per book, so a big library can take hours the first time. You can
 stop whenever you like and carry on later. After that, only new and changed books are copied.
@@ -40,14 +44,38 @@ Tick **Sync automatically every day** to have the app do this by itself. The bro
 appear for each sync. To bring the app back, click its icon near the clock (Windows) or in the menu
 bar (Mac).
 
+### More than one person
+
+Click **Add Account** for each person. **Sync Now** and the daily sync go through all of them in turn,
+and each person's books and logins are kept apart. Click **Edit** to change a login or remove someone.
+
+### Updating
+
+When there's a new version, the app says so at the top of its window, and with a notification if the
+window is closed. Click **Update Now**. The app downloads the new version, closes, and opens again a
+moment later with your accounts still there. To look for one yourself, choose
+**Help > Check for Updates**.
+
+On a Mac you may be asked two things, because the app isn't registered with Apple:
+
+- To let the app change other apps. Allow it in **System Settings > Privacy & Security > App
+  Management**, then update again.
+- To let the new version use the passwords the old one saved. Enter your Mac's password and click
+  **Always Allow**.
+
 ### Your passwords and data
 
-You sign in on Goodreads and StoryGraph themselves, so the app never sees your passwords. Your
-computer remembers that you're signed in, like a browser does, and nothing is sent anywhere else.
-**File > Start Over** signs you out.
+Passwords are saved in your Mac's Keychain or in Windows Credential Manager, and only used to sign in to
+the site they belong to. Your computer also remembers that you're signed in, like a browser does.
+Nothing is sent anywhere else. Once a day the app asks GitHub whether there's a new version.
+
+To delete an account's passwords and records, click **Edit**, then **Remove Account**. Do that before
+you delete the app from a Mac. Uninstalling on Windows deletes the passwords for you.
 
 ### If something goes wrong
 
+- **It can't sign in with your password.** Click **Sign In** and do it yourself in the browser window. The
+  site may want a code. If you've changed your password, click **Edit** to update it.
 - **It keeps asking you to sign in.** Watch the browser window while it syncs. A site may be asking
   you to prove you're not a robot.
 - **It can't get your library from Goodreads.** On Goodreads, go to **My Books > Import and export**
@@ -79,9 +107,14 @@ for every pull request that touches it. The installers are attached to each run.
 2. Tag it and push the tag: `git tag v0.1.0 && git push origin v0.1.0`.
 3. The workflow makes a draft release with the installers. Try them, then publish it.
 
+Publishing is what offers the update to everyone who has the app (`desktop/updater.py`). It looks at the
+release marked "latest" and ignores drafts and pre-releases. It finds the installers by name and checks
+them against the checksums GitHub records, so don't rename them.
+
 ### Signing
 
-The installers aren't signed, which is why people see the warnings above. Removing them needs an
+The installers aren't signed, which is why people see the warnings above and why Macs ask questions after
+an update. Removing them needs an
 [Apple Developer](https://developer.apple.com/programs/) membership to sign and notarize the Mac app,
 and a code signing certificate or [Azure Artifact Signing](https://azure.microsoft.com/products/artifact-signing)
 for Windows.

@@ -1,24 +1,40 @@
 # 📚 Goodreads → StoryGraph Sync
 
-> Automated Docker service for syncing your Goodreads library to TheStoryGraph
+> Copies your Goodreads books, ratings and reviews to StoryGraph, then keeps StoryGraph up to date as you read
+
+## 💻 Get the App
+
+| Your computer | Download |
+|---|---|
+| Windows 10 or 11 | **[Windows](https://github.com/timbroder/Goodreads2Storygraph/releases/latest/download/Goodreads-to-StoryGraph-Windows.exe)** |
+| Mac with an M1 chip or newer | **[Mac (Apple silicon)](https://github.com/timbroder/Goodreads2Storygraph/releases/latest/download/Goodreads-to-StoryGraph-Mac-Apple-Silicon.dmg)** |
+| Older Mac with an Intel chip | **[Mac (Intel)](https://github.com/timbroder/Goodreads2Storygraph/releases/latest/download/Goodreads-to-StoryGraph-Mac-Intel.dmg)** |
+
+Your computer will warn you the first time you open it. [Here's how to get past that](README_DESKTOP.md#installing).
+
+1. Click **Add Account** and enter your Goodreads and StoryGraph logins.
+2. Click **Sync Now**.
+3. Tick **Sync automatically every day** if you'd like it to look after itself.
+
+- **More than one person?** Add an account for each of them, and they all sync together.
+- **Two-factor codes, or signing in with Apple?** Sign in through a browser window instead of saving a password.
+- **New versions** install with one click, from inside the app.
+- **Your passwords** stay in your Mac's Keychain or Windows Credential Manager.
+
+**[Read the full guide to the app](README_DESKTOP.md)**
+
+Prefer to run it on a server? See [Docker Service and Command Line](#-docker-service-and-command-line).
+
+---
 
 [![Tests](https://github.com/timbroder/Goodreads2Storygraph/actions/workflows/tests.yml/badge.svg)](https://github.com/timbroder/Goodreads2Storygraph/actions/workflows/tests.yml)
 [![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://www.docker.com/)
 [![Python](https://img.shields.io/badge/python-3.11+-green.svg)](https://www.python.org/)
 [![Playwright](https://img.shields.io/badge/playwright-automated-orange.svg)](https://playwright.dev/)
 
----
+# 🐳 Docker Service and Command Line
 
-## 💻 Mac and Windows App
-
-Not technical? There's an app for that: install it, sign in to Goodreads and StoryGraph, and click
-**Sync Now**. No Docker, no command line, and it works with two-factor authentication.
-
-**[Get the app and see how to use it](README_DESKTOP.md)**
-
-The rest of this page is about running the sync as a Docker service.
-
----
+Everything from here on is for people who'd rather run the sync on a server, or work on the code.
 
 ## 🎯 What Is This?
 
@@ -349,8 +365,8 @@ For more troubleshooting, see [README_SYNC.md](README_SYNC.md#troubleshooting).
 
 ## 📚 Documentation
 
-- **[README_SYNC.md](README_SYNC.md)** - Detailed setup, configuration, and troubleshooting
 - **[README_DESKTOP.md](README_DESKTOP.md)** - The Mac and Windows app
+- **[README_SYNC.md](README_SYNC.md)** - Docker and command line setup, configuration, and troubleshooting
 - **[.env.example](.env.example)** - All available configuration options
 - **[PROJECT_PLAN.md](PROJECT_PLAN.md)** - Implementation details and architecture
 
@@ -380,7 +396,7 @@ A: No. StoryGraph's import system handles deduplication automatically.
 A: Once daily (default) is recommended. More frequent syncing increases CAPTCHA risk.
 
 **Q: Can I run this without Docker?**
-A: Yes, but you'll need to manually install Python, Playwright, and set up scheduling. See [README_SYNC.md](README_SYNC.md#running-without-docker).
+A: Yes. The [Mac and Windows app](#-get-the-app) is the easy way. For the command line, you'll need to manually install Python, Playwright, and set up scheduling. See [README_SYNC.md](README_SYNC.md#running-without-docker).
 
 **Q: What happens if my library hasn't changed?**
 A: The sync detects this via hash comparison and skips the upload, saving time.
@@ -408,4 +424,5 @@ This project is provided as-is for personal use. Use at your own risk. The autho
 
 **Happy Reading!** 📖✨
 
-For detailed documentation, see [README_SYNC.md](README_SYNC.md).
+For detailed documentation, see [README_DESKTOP.md](README_DESKTOP.md) for the app or
+[README_SYNC.md](README_SYNC.md) for the Docker service.
