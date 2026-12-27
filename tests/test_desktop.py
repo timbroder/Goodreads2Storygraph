@@ -126,6 +126,12 @@ def wait_until(condition, seconds=90):
         time.sleep(0.01)
 
 
+def wait_for_job(worker):
+    """Wait for a background job, and for the window to deal with everything it reported."""
+    wait_until(lambda: not worker.busy)
+    QApplication.processEvents()  # The job's signals were all queued before it ended
+
+
 def row_for(win, site, account_id="a1"):
     return win.cards[account_id].rows[site.key]
 
@@ -138,7 +144,7 @@ def sign_in_to_both(win):
 
 def sync_and_wait(win):
     win.sync_button.click()
-    wait_until(lambda: not win.worker.busy and not win.stop_button.isVisible())
+    wait_for_job(win.worker)
 
 
 def fill_in_account(monkeypatch, name, **logins):
@@ -465,11 +471,9 @@ class TestUpdating:
                 raise outcome
             return outcome
 
-        done = []
         monkeypatch.setattr(updater, "find_update", find_update)
-        win.update_worker.checked.connect(lambda _: done.append(True))
         win.check_updates_action.trigger()
-        wait_until(lambda: done, 10)
+        wait_for_job(win.update_worker)
 
     def test_one_click_installs_and_closes(self, main_window, informed, monkeypatch, tmp_path):
         installed, closing = [], []
