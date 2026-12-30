@@ -1,4 +1,7 @@
 {
-  "database": "beads.db",
-  "jsonl_export": "issues.jsonl"
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "Goodreads2Storygraph",
+  "project_id": "080990aa-6477-45db-a71b-a366044f809b"
 }
