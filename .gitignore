@@ -151,3 +151,6 @@ temp/
 # Debug files
 debug/
 *.debug
+
+# Beads lock files
+*.gate.lock*
