@@ -8,6 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
     cron \
     tzdata \
+    xvfb \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements and install Python dependencies
@@ -34,6 +35,9 @@ COPY docker/sync_wrapper.sh /app/sync_wrapper.sh
 # Make scripts executable
 RUN chmod +x /app/entrypoint.sh /app/sync_wrapper.sh
 
+# cron only works as root. This lets pwuser start it, and it runs the sync as pwuser.
+RUN chmod u+s /usr/sbin/cron
+
 # Fix permissions for existing pwuser (UID 1000 in playwright image)
 RUN chown -R pwuser:pwuser /app /data
 
@@ -41,7 +45,9 @@ RUN chown -R pwuser:pwuser /app /data
 USER pwuser
 
 # Set environment defaults
-ENV HEADLESS=true \
+# DISPLAY is the virtual screen that entrypoint.sh starts
+ENV HEADLESS=false \
+    DISPLAY=:99 \
     LOG_LEVEL=INFO \
     TZ=America/New_York \
     CRON_SCHEDULE="0 3 * * *"

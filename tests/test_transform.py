@@ -119,7 +119,7 @@ class TestCalculateHash:
         """Test hash matches manual SHA256 calculation."""
         csv_file = tmp_path / "test.csv"
         content = "Title,Author\nTest Book,Test Author\n"
-        csv_file.write_text(content)
+        csv_file.write_bytes(content.encode())  # Same bytes on Windows
 
         # Calculate hash manually
         sha256_hash = hashlib.sha256()

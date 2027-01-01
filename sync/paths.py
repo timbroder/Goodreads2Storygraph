@@ -1,14 +1,17 @@
 """Centralized path management for local and Docker environments."""
 
+import os
 from pathlib import Path
 
 
 def data_root() -> Path:
     """Get the data root directory.
 
-    Prefers local ./data (for development) over /data (Docker).
-    Creates the directory if it doesn't exist.
+    Uses DATA_PATH if set. Otherwise prefers local ./data (for development)
+    over /data (Docker).
     """
+    if os.getenv("DATA_PATH"):
+        return Path(os.environ["DATA_PATH"])
     local = Path("data")
     if local.exists() or not Path("/data").exists():
         return local

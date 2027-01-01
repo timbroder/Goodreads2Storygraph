@@ -2,7 +2,7 @@
 
 import pytest
 
-from sync.models import BookRecord, DeltaResult, _clean_isbn, _safe_int, _safe_float
+from sync.models import BookRecord, DeltaResult, _clean_isbn, _safe_int, _safe_float, is_same_title
 
 
 class TestCleanISBN:
@@ -224,3 +224,21 @@ class TestDeltaResult:
             retryable_books=["c"],
         )
         assert delta.sync_books == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("goodreads, storygraph, same", [
+    ("The Calculating Stars (Lady Astronaut Universe, #1)", "The Calculating Stars", True),
+    ("One Piece, Volume 1: Romance Dawn", "One Piece, Vol. 1: Romance Dawn", True),
+    ("Berserk Deluxe Edition Volume 14", "Berserk Deluxe Volume 14", True),
+    ("The Dungeon Anarchist's Cookbook (Dungeon Crawler Carl, #3)",
+     "The Dungeon Anarchist’s Cookbook: Dungeon Crawler Carl Book 3", True),
+    ("How to Be an Antiracist (One World Essentials)", "How to Be an Antiracist", True),
+    ("Julie (Julie of the Wolves, #2)", "Julie of the Wolves", False),
+    ("Berserk Deluxe Edition Volume 14", "Berserk Deluxe Volume 13", False),
+    ("Saga (Volume 2)", "Saga (Volume 3)", False),
+    ("Beard Science (Winston Brothers, #3)", "Beard in Mind", False),
+    ("Dune (Dune, #1)", "Dune #2", False),
+    ("Critical Role: Vox Machina Origins Volume II", "Critical Role: Vox Machina Origins Volume III", False),
+])
+def test_is_same_title(goodreads, storygraph, same):
+    assert is_same_title(goodreads, storygraph) == same

@@ -1,13 +1,40 @@
 # 📚 Goodreads → StoryGraph Sync
 
-> Automated Docker service for syncing your Goodreads library to TheStoryGraph
+> Copies your Goodreads books, ratings and reviews to StoryGraph, then keeps StoryGraph up to date as you read
+
+## 💻 Get the App
+
+| Your computer | Download |
+|---|---|
+| Windows 10 or 11 | **[Windows](https://github.com/timbroder/Goodreads2Storygraph/releases/latest/download/Goodreads-to-StoryGraph-Windows.exe)** |
+| Mac with an M1 chip or newer | **[Mac (Apple silicon)](https://github.com/timbroder/Goodreads2Storygraph/releases/latest/download/Goodreads-to-StoryGraph-Mac-Apple-Silicon.dmg)** |
+| Older Mac with an Intel chip | **[Mac (Intel)](https://github.com/timbroder/Goodreads2Storygraph/releases/latest/download/Goodreads-to-StoryGraph-Mac-Intel.dmg)** |
+
+Your computer will warn you the first time you open it. [Here's how to get past that](README_DESKTOP.md#installing).
+
+1. Click **Add Account** and enter your Goodreads and StoryGraph logins.
+2. Click **Sync Now**.
+3. Tick **Sync automatically every day** if you'd like it to look after itself.
+
+- **More than one person?** Add an account for each of them, and they all sync together.
+- **Two-factor codes, or signing in with Apple?** Sign in through a browser window instead of saving a password.
+- **New versions** install with one click, from inside the app.
+- **Your passwords** stay in your Mac's Keychain or Windows Credential Manager.
+
+**[Read the full guide to the app](README_DESKTOP.md)**
+
+Prefer to run it on a server? See [Docker Service and Command Line](#-docker-service-and-command-line).
+
+---
 
 [![Tests](https://github.com/timbroder/Goodreads2Storygraph/actions/workflows/tests.yml/badge.svg)](https://github.com/timbroder/Goodreads2Storygraph/actions/workflows/tests.yml)
 [![Docker](https://img.shields.io/badge/docker-ready-blue.svg)](https://www.docker.com/)
 [![Python](https://img.shields.io/badge/python-3.11+-green.svg)](https://www.python.org/)
 [![Playwright](https://img.shields.io/badge/playwright-automated-orange.svg)](https://playwright.dev/)
 
----
+# 🐳 Docker Service and Command Line
+
+Everything from here on is for people who'd rather run the sync on a server, or work on the code.
 
 ## 🎯 What Is This?
 
@@ -33,7 +60,6 @@ Manually exporting from Goodreads and importing to StoryGraph is tedious. This t
 - ✅ **Docker-Based** - No manual dependency management
 - ✅ **Comprehensive Logging** - Per-run logs with timestamps and error screenshots
 - ✅ **Dry Run Mode** - Test without affecting your StoryGraph library
-- ✅ **Zero Duplicates** - StoryGraph handles deduplication automatically
 
 ---
 
@@ -95,10 +121,11 @@ That's it! The service will now run automatically based on your schedule (defaul
 
 ```bash
 # Copy the example
-cp accounts.example.json /data/config/accounts.json
+mkdir -p data/config
+cp accounts.example.json data/config/accounts.json
 
 # Edit with your accounts
-nano /data/config/accounts.json
+nano data/config/accounts.json
 ```
 
 2. **Add your accounts:**
@@ -153,14 +180,14 @@ Account names must:
 
 Run a sync immediately:
 ```bash
-docker exec goodreads-sync python -m sync.main
+docker exec goodreads2storygraph-sync python -m sync.main
 ```
 
 ### View Logs
 
 ```bash
 # Real-time container logs
-docker logs -f goodreads-sync
+docker logs -f goodreads2storygraph-sync
 
 # Main sync log
 tail -f data/logs/sync.log
@@ -172,13 +199,13 @@ ls data/logs/runs/
 ### Test Without Uploading
 
 ```bash
-docker exec goodreads-sync sh -c "DRY_RUN=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "DRY_RUN=true python -m sync.main"
 ```
 
 ### Force Full Sync
 
 ```bash
-docker exec goodreads-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
 ```
 
 ---
@@ -206,10 +233,10 @@ CRON_SCHEDULE=0 6,18 * * *
 |----------|---------|-------------|
 | `CRON_SCHEDULE` | `0 3 * * *` | When to run sync |
 | `TZ` | `America/New_York` | Timezone |
-| `HEADLESS` | `true` | Hide browser window |
+| `HEADLESS` | `false` | Hide browser window (Goodreads login has stopped working with this on) |
 | `LOG_LEVEL` | `INFO` | Logging verbosity |
 | `DRY_RUN` | `false` | Test mode (no upload) |
-| `FORCE_FULL_SYNC` | `false` | Ignore change detection |
+| `FORCE_FULL_SYNC` | `false` | Sync every book again, even if nothing changed |
 
 See [`.env.example`](.env.example) for all options.
 
@@ -240,6 +267,7 @@ Goodreads2Storygraph/
 ├── sync/                      # Core Python package
 │   ├── main.py               # Entry point & orchestration
 │   ├── config.py             # Multi-account configuration loader
+│   ├── engine.py             # Finds and syncs what changed
 │   ├── goodreads.py          # Goodreads export automation
 │   ├── storygraph.py         # StoryGraph upload automation
 │   ├── state.py              # Hash tracking & persistence
@@ -247,6 +275,8 @@ Goodreads2Storygraph/
 │   ├── selectors.py          # Web element selectors
 │   ├── logging_setup.py      # Logging configuration
 │   └── exceptions.py         # Custom exceptions
+├── desktop/                   # Mac and Windows app
+├── packaging/                 # Installers for the app
 ├── docker/                    # Docker infrastructure
 │   ├── Dockerfile            # Container image
 │   ├── entrypoint.sh         # Startup script
@@ -285,20 +315,20 @@ docker compose restart
 
 ```bash
 # Is it running?
-docker ps | grep goodreads-sync
+docker ps | grep goodreads2storygraph-sync
 
 # Is cron configured?
-docker exec goodreads-sync crontab -l
+docker exec goodreads2storygraph-sync crontab -l
 
 # Recent logs
-docker logs --tail 50 goodreads-sync
+docker logs --tail 50 goodreads2storygraph-sync
 ```
 
 ### Debug Mode
 
 Run with full logging:
 ```bash
-docker exec goodreads-sync sh -c "LOG_LEVEL=DEBUG python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "LOG_LEVEL=DEBUG python -m sync.main"
 ```
 
 ### Error Screenshots
@@ -314,11 +344,11 @@ For more troubleshooting, see [README_SYNC.md](README_SYNC.md#troubleshooting).
 
 ## ⚠️ Known Limitations
 
-1. **No 2FA Support** - Both accounts must have two-factor authentication disabled
+1. **No 2FA Support** - Both accounts must have two-factor authentication disabled (the desktop app doesn't need this)
 2. **CAPTCHA Risk** - Frequent automation may trigger CAPTCHA challenges
 3. **UI Changes** - Website updates may break selectors (requires updates to `sync/selectors.py`)
 4. **Terms of Service** - Automation may violate site ToS (use at your own risk)
-5. **Full Sync Only** - Uploads entire library each time (StoryGraph deduplicates)
+5. **Read Dates Aren't Copied** - Sending them added a second read to each book, so it's switched off for now
 6. **Network Dependency** - Requires stable internet connection
 
 ---
@@ -335,7 +365,8 @@ For more troubleshooting, see [README_SYNC.md](README_SYNC.md#troubleshooting).
 
 ## 📚 Documentation
 
-- **[README_SYNC.md](README_SYNC.md)** - Detailed setup, configuration, and troubleshooting
+- **[README_DESKTOP.md](README_DESKTOP.md)** - The Mac and Windows app
+- **[README_SYNC.md](README_SYNC.md)** - Docker and command line setup, configuration, and troubleshooting
 - **[.env.example](.env.example)** - All available configuration options
 - **[PROJECT_PLAN.md](PROJECT_PLAN.md)** - Implementation details and architecture
 
@@ -359,13 +390,15 @@ Please test thoroughly and include:
 ## ❓ FAQ
 
 **Q: Will this create duplicates in StoryGraph?**
-A: No. StoryGraph's import system handles deduplication automatically.
+A: No. Earlier versions added a second *read* to books that have a read date, so StoryGraph listed those
+books more than once. Current versions correct the date of the read that's already there. They only add a
+read if Goodreads says you've read the book more times than StoryGraph does.
 
 **Q: How often should I sync?**
 A: Once daily (default) is recommended. More frequent syncing increases CAPTCHA risk.
 
 **Q: Can I run this without Docker?**
-A: Yes, but you'll need to manually install Python, Playwright, and set up scheduling. See [README_SYNC.md](README_SYNC.md#running-without-docker).
+A: Yes. The [Mac and Windows app](#-get-the-app) is the easy way. For the command line, you'll need to manually install Python, Playwright, and set up scheduling. See [README_SYNC.md](README_SYNC.md#running-without-docker).
 
 **Q: What happens if my library hasn't changed?**
 A: The sync detects this via hash comparison and skips the upload, saving time.
@@ -393,4 +426,5 @@ This project is provided as-is for personal use. Use at your own risk. The autho
 
 **Happy Reading!** 📖✨
 
-For detailed documentation, see [README_SYNC.md](README_SYNC.md).
+For detailed documentation, see [README_DESKTOP.md](README_DESKTOP.md) for the app or
+[README_SYNC.md](README_SYNC.md) for the Docker service.

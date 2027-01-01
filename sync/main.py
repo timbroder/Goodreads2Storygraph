@@ -2,13 +2,13 @@
 
 import argparse
 import logging
+import re
 import sys
-from playwright.sync_api import Browser, Playwright, sync_playwright
+from playwright.sync_api import Browser, sync_playwright
 
 from .config import AccountConfig, Config, load_config
+from .engine import sync_csv
 from .exceptions import (
-    BookNotFoundError,
-    BookSyncError,
     GoodreadsExportError,
     StateError,
     StoryGraphUploadError,
@@ -18,16 +18,8 @@ from .browser import launch_browser
 from .goodreads import GoodreadsClient
 from .isbn_lookup import enrich_csv_with_isbns
 from .logging_setup import setup_logging
-from .state import (
-    calculate_csv_hash,
-    compute_delta,
-    load_state,
-    mark_book_failed,
-    mark_book_synced,
-    save_state,
-    should_skip_upload,
-)
-from .storygraph import StoryGraphClient
+from .models import SHELF_PROGRESS, BookRecord, is_further_along
+from .state import calculate_csv_hash, load_state, save_state
 from .transform import count_books, parse_csv_to_books, validate_csv
 
 
@@ -82,8 +74,7 @@ def sync_account(account: AccountConfig, config: Config, browser: Browser, logge
         logger.info("-" * 60)
 
         validate_csv(csv_path)
-        book_count = count_books(csv_path)
-        logger.info(f"{account_prefix} CSV validated: {book_count} books found")
+        logger.info(f"{account_prefix} CSV validated: {count_books(csv_path)} books found")
 
         # Step 2b: Enrich ISBNs if enabled
         if config.enrich_isbns:
@@ -97,111 +88,8 @@ def sync_account(account: AccountConfig, config: Config, browser: Browser, logge
             else:
                 logger.info(f"{account_prefix} All books already have ISBNs")
 
-        # Step 3: Fast-path check — skip if CSV completely unchanged
-        logger.info("-" * 60)
-        logger.info(f"{account_prefix} STEP 3: Check for changes")
-        logger.info("-" * 60)
-
-        skip, reason = should_skip_upload(csv_path, account.name, config.force_sync)
-        if skip:
-            logger.info(f"{account_prefix} Skipping sync: {reason}")
-            logger.info("=" * 60)
-            logger.info(f"{account_prefix} Sync complete (no changes)")
-            logger.info("=" * 60)
-            return True
-        logger.info(f"{account_prefix} {reason}")
-
-        # Step 4: Parse CSV and compute delta
-        logger.info("-" * 60)
-        logger.info(f"{account_prefix} STEP 4: Compute delta")
-        logger.info("-" * 60)
-
-        csv_books = parse_csv_to_books(csv_path)
-        state = load_state(account.name)
-        delta = compute_delta(csv_books, state, max_retries=config.max_retries)
-
-        logger.info(f"{account_prefix} Delta: "
-                     f"{len(delta.new_books)} new, "
-                     f"{len(delta.changed_books)} changed, "
-                     f"{delta.unchanged_count} unchanged, "
-                     f"{len(delta.removed_book_ids)} removed (not synced), "
-                     f"{len(delta.retryable_books)} retryable")
-
-        if delta.removed_book_ids:
-            logger.info(f"{account_prefix} Removed from Goodreads (kept on StoryGraph): "
-                         f"{len(delta.removed_book_ids)} books")
-
-        if not delta.has_changes and not config.force_sync:
-            logger.info(f"{account_prefix} No books to sync")
-            # Still update the CSV hash so fast-path works next time
-            csv_hash = calculate_csv_hash(csv_path)
-            save_state(csv_hash=csv_hash, book_count=book_count, account_name=account.name)
-            logger.info("=" * 60)
-            logger.info(f"{account_prefix} Sync complete (no book changes)")
-            logger.info("=" * 60)
-            return True
-
-        # Step 5: Sync books to StoryGraph
-        if config.dry_run:
-            logger.info("-" * 60)
-            logger.info(f"{account_prefix} DRY RUN: Would sync {len(delta.sync_books)} books")
-            logger.info("-" * 60)
-            for book in delta.sync_books[:10]:
-                logger.info(f"{account_prefix}   - {book.title} by {book.author} [{book.exclusive_shelf}]")
-            if len(delta.sync_books) > 10:
-                logger.info(f"{account_prefix}   ... and {len(delta.sync_books) - 10} more")
-        else:
-            logger.info("-" * 60)
-            logger.info(f"{account_prefix} STEP 5: Sync {len(delta.sync_books)} books to StoryGraph")
-            logger.info("-" * 60)
-
-            storygraph_client = StoryGraphClient(
-                browser,
-                account.storygraph_email,
-                account.storygraph_password,
-                account.name
-            )
-            storygraph_client.login()
-
-            synced = 0
-            failed = 0
-            books_to_sync = delta.sync_books
-
-            # Respect max_sync_items limit
-            if config.max_sync_items and len(books_to_sync) > config.max_sync_items:
-                logger.info(f"{account_prefix} Limiting to {config.max_sync_items} books (of {len(books_to_sync)})")
-                books_to_sync = books_to_sync[:config.max_sync_items]
-
-            for i, book in enumerate(books_to_sync, 1):
-                logger.info(f"{account_prefix} [{i}/{len(books_to_sync)}] {book.title}")
-                try:
-                    storygraph_client.add_book(book)
-                    mark_book_synced(account.name, book.book_id, book.row_hash())
-                    synced += 1
-                except BookNotFoundError:
-                    mark_book_failed(account.name, book.book_id, book.row_hash(), "not found")
-                    failed += 1
-                    logger.warning(f"{account_prefix} Not found on StoryGraph: {book.title}")
-                except BookSyncError as e:
-                    mark_book_failed(account.name, book.book_id, book.row_hash(), str(e))
-                    failed += 1
-                    logger.error(f"{account_prefix} Failed to sync: {book.title}: {e}")
-
-                # Rate limiting delay (skip after last book)
-                if i < len(books_to_sync):
-                    storygraph_client.wait_with_jitter(config.sync_delay_min, config.sync_delay_max)
-
-            storygraph_client.close()
-            logger.info(f"{account_prefix} Sync results: {synced} synced, {failed} failed")
-
-        # Step 6: Update state
-        logger.info("-" * 60)
-        logger.info(f"{account_prefix} STEP 6: Update state")
-        logger.info("-" * 60)
-
-        csv_hash = calculate_csv_hash(csv_path)
-        save_state(csv_hash=csv_hash, book_count=book_count, account_name=account.name)
-        logger.info(f"{account_prefix} State updated")
+        # Step 3: Sync what changed
+        sync_csv(csv_path, account, config, logger, get_browser=lambda: browser)
 
         logger.info("=" * 60)
         logger.info(f"{account_prefix} Sync complete")
@@ -249,84 +137,13 @@ def sync_from_csv(csv_path: str, account_name: str = "default") -> int:
 
         # Validate CSV
         validate_csv(csv_path)
-        book_count = count_books(csv_path)
-        logger.info(f"CSV validated: {book_count} books")
+        logger.info(f"CSV validated: {count_books(csv_path)} books")
 
-        # Check for changes
-        skip, reason = should_skip_upload(csv_path, account.name, config.force_sync)
-        if skip:
-            logger.info(f"Skipping sync: {reason}")
-            return 0
-        logger.info(reason)
-
-        # Compute delta
-        csv_books = parse_csv_to_books(csv_path)
-        state = load_state(account.name)
-        delta = compute_delta(csv_books, state, max_retries=config.max_retries)
-
-        logger.info(f"Delta: {len(delta.new_books)} new, "
-                     f"{len(delta.changed_books)} changed, "
-                     f"{delta.unchanged_count} unchanged, "
-                     f"{len(delta.removed_book_ids)} removed, "
-                     f"{len(delta.retryable_books)} retryable")
-
-        if not delta.has_changes and not config.force_sync:
-            logger.info("No books to sync")
-            csv_hash = calculate_csv_hash(csv_path)
-            save_state(csv_hash=csv_hash, book_count=book_count, account_name=account.name)
-            return 0
-
-        if config.dry_run:
-            logger.info(f"DRY RUN: Would sync {len(delta.sync_books)} books")
-            for book in delta.sync_books[:20]:
-                logger.info(f"  - {book.title} by {book.author} [{book.exclusive_shelf}]")
-            if len(delta.sync_books) > 20:
-                logger.info(f"  ... and {len(delta.sync_books) - 20} more")
-        else:
-            from playwright.sync_api import sync_playwright
-            with sync_playwright() as playwright:
-                browser = launch_browser(playwright, headless=config.headless)
-                try:
-                    storygraph_client = StoryGraphClient(
-                        browser,
-                        account.storygraph_email,
-                        account.storygraph_password,
-                        account.name
-                    )
-                    storygraph_client.login()
-
-                    books_to_sync = delta.sync_books
-                    if config.max_sync_items and len(books_to_sync) > config.max_sync_items:
-                        logger.info(f"Limiting to {config.max_sync_items} books")
-                        books_to_sync = books_to_sync[:config.max_sync_items]
-
-                    synced = 0
-                    failed = 0
-                    for i, book in enumerate(books_to_sync, 1):
-                        logger.info(f"[{i}/{len(books_to_sync)}] {book.title}")
-                        try:
-                            storygraph_client.add_book(book)
-                            mark_book_synced(account.name, book.book_id, book.row_hash())
-                            synced += 1
-                        except BookNotFoundError:
-                            mark_book_failed(account.name, book.book_id, book.row_hash(), "not found")
-                            failed += 1
-                            logger.warning(f"Not found: {book.title}")
-                        except BookSyncError as e:
-                            mark_book_failed(account.name, book.book_id, book.row_hash(), str(e))
-                            failed += 1
-                            logger.error(f"Failed: {book.title}: {e}")
-
-                        if i < len(books_to_sync):
-                            storygraph_client.wait_with_jitter(config.sync_delay_min, config.sync_delay_max)
-
-                    storygraph_client.close()
-                    logger.info(f"Results: {synced} synced, {failed} failed")
-                finally:
-                    browser.close()
-
-        csv_hash = calculate_csv_hash(csv_path)
-        save_state(csv_hash=csv_hash, book_count=book_count, account_name=account.name)
+        with sync_playwright() as playwright:
+            sync_csv(
+                csv_path, account, config, logger,
+                get_browser=lambda: launch_browser(playwright, headless=config.headless),
+            )
         return 0
 
     except Exception as e:
@@ -411,25 +228,62 @@ def main() -> int:
         return 1
 
 
-def _load_storygraph_isbns(storygraph_csv: str) -> tuple[set, set]:
+def _title_key(title: str) -> str:
+    """Normalize a title for matching.
+
+    Goodreads appends the series, as in "Dune (Dune, #1)"; StoryGraph doesn't.
     """
-    Parse a StoryGraph export CSV and return sets of ISBNs and lowercase titles.
+    return re.sub(r"\s*\([^)]*#[^)]*\)\s*$", "", title).strip().lower()
+
+
+def _load_storygraph_books(storygraph_csv: str) -> tuple[dict, dict]:
+    """
+    Parse a StoryGraph export CSV.
 
     Returns:
-        Tuple of (isbn_set, title_set)
+        Tuple of (books by ISBN, books by normalized title), where each book is its
+        status and the dates it was finished. If a book is there more than once, it has
+        the status that is furthest along, and all the dates.
+
+    Raises:
+        SyncError: If the file is not a StoryGraph export
     """
     import csv
-    isbns = set()
-    titles = set()
-    with open(storygraph_csv, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
+    isbns = {}
+    titles = {}
+
+    def add(books: dict, key: str, status: str, dates: set) -> None:
+        known_status, known_dates = books.get(key, (status, set()))
+        further = max(known_status, status, key=lambda s: SHELF_PROGRESS.get(s, -1))
+        books[key] = (further, known_dates | dates)
+
+    with open(storygraph_csv, "r", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        # A Goodreads export also has titles, so using one here by mistake would
+        # mark every book as already copied.
+        if "ISBN/UID" not in (reader.fieldnames or []):
+            raise SyncError(f"Not a StoryGraph export: {storygraph_csv}")
+        for row in reader:
             isbn = row.get("ISBN/UID", "").strip()
             title = row.get("Title", "").strip()
+            status = (row.get("Read Status") or "").strip().lower().replace(" ", "-")
+            # Each is a date, or the dates it was started and finished with "-" between them
+            dates = {d.split("-")[-1].strip() for d in (row.get("Dates Read") or "").split(",") if d.strip()}
             if isbn:
-                isbns.add(isbn)
+                add(isbns, isbn, status, dates)
             if title:
-                titles.add(title.lower())
+                add(titles, _title_key(title), status, dates)
     return isbns, titles
+
+
+def _is_behind(book: BookRecord, storygraph_status: str) -> bool:
+    """
+    Check whether a book is further along on Goodreads than on StoryGraph.
+
+    Never true the other way round, so that books someone has finished on StoryGraph
+    aren't put back. Statuses we don't know, such as paused, are left alone.
+    """
+    return is_further_along(book.storygraph_shelf(), storygraph_status)
 
 
 def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str = "default") -> int:
@@ -438,7 +292,8 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
 
     If a StoryGraph CSV is provided, only books found on both platforms
     (matched by ISBN or title) are marked as synced. Unmatched Goodreads
-    books are left as "new" so they'll be synced on the next run.
+    books, books that are further along on Goodreads, and books whose read date
+    couldn't be copied before, are left to be synced on the next run.
 
     If no StoryGraph CSV is provided, ALL Goodreads books are marked as
     synced (use this only if you're sure everything is already on StoryGraph).
@@ -457,34 +312,50 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
         csv_hash = calculate_csv_hash(goodreads_csv)
 
         # Load StoryGraph data for comparison if provided
-        sg_isbns = set()
-        sg_titles = set()
+        sg_isbns = {}
+        sg_titles = {}
         if storygraph_csv:
-            sg_isbns, sg_titles = _load_storygraph_isbns(storygraph_csv)
+            sg_isbns, sg_titles = _load_storygraph_books(storygraph_csv)
             print(f"StoryGraph export: {len(sg_isbns)} books with ISBN, {len(sg_titles)} total")
 
         # Build per-book state
+        synced_before = (load_state(account_name) or {}).get("books", {})
         books_synced = {}
         books_new = []
+        behind = undated = 0
         for book_id, book in csv_books.items():
             if storygraph_csv:
                 # Check if this book exists on StoryGraph
-                matched = False
+                status, dates = None, set()
                 if book.isbn13 and book.isbn13 in sg_isbns:
-                    matched = True
+                    status, dates = sg_isbns[book.isbn13]
                 elif book.isbn and book.isbn in sg_isbns:
-                    matched = True
-                elif book.title.lower() in sg_titles:
-                    matched = True
+                    status, dates = sg_isbns[book.isbn]
+                elif _title_key(book.title) in sg_titles:
+                    status, dates = sg_titles[_title_key(book.title)]
 
-                if matched:
+                if status is None:
+                    books_new.append(book)
+                elif _is_behind(book, status):
+                    books_new.append(book)
+                    behind += 1
+                elif (
+                    book.exclusive_shelf == status == "read"
+                    and book.date_read and book.date_read not in dates
+                    and synced_before.get(book_id, {}).get("date_read") == ""
+                ):
+                    books_new.append(book)  # We couldn't copy its date before
+                    undated += 1
+                else:
                     books_synced[book_id] = {
                         "row_hash": book.row_hash(),
                         "last_synced": "seeded",
                         "status": "synced",
                     }
-                else:
-                    books_new.append(book)
+                    if book.date_read and book.date_read in dates:
+                        books_synced[book_id]["date_read"] = book.date_read
+                    elif "date_read" in synced_before.get(book_id, {}):
+                        books_synced[book_id]["date_read"] = synced_before[book_id]["date_read"]
             else:
                 # No StoryGraph CSV — mark everything as synced
                 books_synced[book_id] = {
@@ -492,6 +363,13 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
                     "last_synced": "seeded",
                     "status": "synced",
                 }
+
+        already_there = len(books_synced)
+        for book in books_new:
+            # Without a hash it's sent again, but not with a date StoryGraph already has
+            before = synced_before.get(book.book_id, {})
+            if "date_read" in before:
+                books_synced[book.book_id] = {**before, "row_hash": ""}
 
         save_state(
             csv_hash=csv_hash,
@@ -501,8 +379,13 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
             failed_books={},
         )
 
+        logging.getLogger("sync").info(
+            f"[{account_name}] Compared {len(csv_books)} books: {already_there} already there, "
+            f"{behind} on an earlier shelf, {undated} without their read date, "
+            f"{len(books_new) - behind - undated} missing"
+        )
         print(f"\nGoodreads books: {len(csv_books)}")
-        print(f"Marked as synced: {len(books_synced)}")
+        print(f"Marked as synced: {already_there}")
         print(f"New (will sync next run): {len(books_new)}")
         print(f"CSV hash: {csv_hash}")
 

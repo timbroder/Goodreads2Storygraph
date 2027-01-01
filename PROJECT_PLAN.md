@@ -152,7 +152,7 @@ services:
 **Optional:**
 - `CRON_SCHEDULE` (default: `0 3 * * *`)
 - `TZ` (default: `America/New_York`)
-- `HEADLESS` (default: `true`)
+- `HEADLESS` (default: `false`)
 - `LOG_LEVEL` (default: `INFO`)
 - `MAX_SYNC_ITEMS` (default: no limit)
 - `DRY_RUN` (default: `false`)

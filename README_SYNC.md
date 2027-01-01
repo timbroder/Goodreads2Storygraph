@@ -26,7 +26,6 @@ This service automatically syncs your Goodreads library to TheStoryGraph using b
 - ✅ **Comprehensive logging** - Per-run logs with screenshots on failures
 - ✅ **Docker-based** - Isolated environment with all dependencies included
 - ✅ **Dry run mode** - Test without affecting your StoryGraph library
-- ✅ **No transformation** - Uploads raw Goodreads CSV (StoryGraph handles deduplication)
 
 ---
 
@@ -90,11 +89,11 @@ docker compose up -d
 |----------|---------|-------------|
 | `CRON_SCHEDULE` | `0 3 * * *` | Cron expression for sync schedule |
 | `TZ` | `America/New_York` | Timezone for scheduling |
-| `HEADLESS` | `true` | Run browser in headless mode |
+| `HEADLESS` | `false` | Run browser in headless mode. Goodreads login has stopped working with this on |
 | `LOG_LEVEL` | `INFO` | Logging level (DEBUG, INFO, WARNING, ERROR, CRITICAL) |
 | `MAX_SYNC_ITEMS` | (no limit) | Maximum books to sync (for testing) |
 | `DRY_RUN` | `false` | Export but don't upload (testing mode) |
-| `FORCE_FULL_SYNC` | `false` | Force upload even if CSV unchanged |
+| `FORCE_FULL_SYNC` | `false` | Sync every book again, even if nothing changed |
 
 ### Cron Schedule Examples
 
@@ -120,14 +119,14 @@ CRON_SCHEDULE=0 6,18 * * *
 
 Execute a sync immediately (useful for testing):
 ```bash
-docker exec goodreads-sync python -m sync.main
+docker exec goodreads2storygraph-sync python -m sync.main
 ```
 
 ### Viewing Logs
 
 **Real-time logs:**
 ```bash
-docker logs -f goodreads-sync
+docker logs -f goodreads2storygraph-sync
 ```
 
 **Main log file:**
@@ -145,14 +144,14 @@ cat data/logs/runs/2026-01-15_030000.log
 
 Test the export process without uploading:
 ```bash
-docker exec goodreads-sync sh -c "DRY_RUN=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "DRY_RUN=true python -m sync.main"
 ```
 
 ### Force Full Sync
 
 Force upload even if library unchanged:
 ```bash
-docker exec goodreads-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
 ```
 
 ### Checking Container Status
@@ -162,10 +161,10 @@ docker exec goodreads-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
 docker ps
 
 # Check if cron is running
-docker exec goodreads-sync ps aux | grep cron
+docker exec goodreads2storygraph-sync ps aux | grep cron
 
 # View crontab
-docker exec goodreads-sync crontab -l
+docker exec goodreads2storygraph-sync crontab -l
 ```
 
 ### Stopping the Service
@@ -279,10 +278,8 @@ data/
   ```bash
   rm data/state/playwright_storage_*.json
   ```
-- Run in non-headless mode to see what's happening:
-  ```bash
-  docker exec goodreads-sync sh -c "HEADLESS=false python -m sync.main"
-  ```
+- Make sure `HEADLESS` isn't set to `true` in `.env`
+- Look at the screenshots in `data/artifacts/screenshots/` to see what the browser saw
 
 #### 2. CAPTCHA Challenges
 
@@ -314,13 +311,13 @@ data/
 **Solutions**:
 ```bash
 # Check container is running
-docker ps | grep goodreads-sync
+docker ps | grep goodreads2storygraph-sync
 
 # Check cron is running inside container
-docker exec goodreads-sync ps aux | grep cron
+docker exec goodreads2storygraph-sync ps aux | grep cron
 
 # Check crontab is configured
-docker exec goodreads-sync crontab -l
+docker exec goodreads2storygraph-sync crontab -l
 
 # Restart container
 docker compose restart
@@ -343,7 +340,7 @@ docker compose run --user root goodreads-sync python -m sync.main
 
 Enable detailed logging:
 ```bash
-docker exec goodreads-sync sh -c "LOG_LEVEL=DEBUG HEADLESS=false python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "LOG_LEVEL=DEBUG python -m sync.main"
 ```
 
 ### Viewing Error Screenshots
@@ -379,7 +376,7 @@ STORAGE_STATE_EXPIRY_DAYS=14  # Re-login after 14 days (default is 30)
 
 Sync only first N books (for testing):
 ```bash
-docker exec goodreads-sync sh -c "MAX_SYNC_ITEMS=50 python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "MAX_SYNC_ITEMS=50 python -m sync.main"
 ```
 
 ### Custom Data Directory
@@ -430,30 +427,40 @@ Storage state may expire randomly. Service will auto-retry with fresh login.
 ### 7. Network Dependency
 Requires stable internet connection. Transient failures will be logged but may cause sync to fail.
 
-### 8. No Incremental Sync
-Always uploads full library. StoryGraph handles deduplication server-side.
+### 8. Read Dates Aren't Copied
+Sending them added a second read to each book, so it's switched off for now.
 
 ---
 
 ## FAQ
 
 ### Q: Will this create duplicate books in StoryGraph?
-**A:** No. StoryGraph's import process handles deduplication automatically. Existing books are matched and updated, not duplicated.
+**A:** No. Earlier versions added a second *read* to books that have a read date, so StoryGraph listed those
+books more than once. Current versions correct the date of the read that's already there. They only add a
+read if Goodreads says you've read the book more times than StoryGraph does.
 
 ### Q: How often should I run the sync?
 **A:** Once daily is recommended (default: 3 AM). More frequent syncing increases CAPTCHA and rate limit risks.
 
 ### Q: Can I sync multiple Goodreads accounts?
-**A:** Not with a single container. You'd need to run separate containers with different `.env` files.
+**A:** Yes, by listing them in `data/config/accounts.json`. See [Multi-Account Support](README.md#-multi-account-support).
 
 ### Q: What happens if my Goodreads library hasn't changed?
 **A:** The sync intelligently skips the upload step, saving time and reducing server load.
 
 ### Q: How do I force a re-sync?
-**A:** Set `FORCE_FULL_SYNC=true` in `.env` or run:
+**A:** Run:
 ```bash
-docker exec goodreads-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
+docker exec goodreads2storygraph-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
 ```
+This goes through every book, at around half a minute each. If it's interrupted, run it again and it starts
+with the books it hasn't reached. Leave
+`FORCE_FULL_SYNC=false` in `.env`, or every scheduled sync will do all of this again.
+
+### Q: Some books are on the wrong shelf or missing a rating. How do I fix them?
+**A:** Earlier versions could add books you'd read to your to-read pile, and didn't save ratings for books
+without a written review. Those books count as synced, so update to this version and force a re-sync
+once, as above. Ratings you've already given on StoryGraph are left alone.
 
 ### Q: Where are my credentials stored?
 **A:** In the `.env` file (never committed to git). Inside the container, they're in environment variables.
@@ -481,11 +488,8 @@ docker compose up -d
 ```
 
 ### Q: Can I see the browser while it runs?
-**A:** Yes, set `HEADLESS=false` and run manually:
-```bash
-docker exec goodreads-sync sh -c "HEADLESS=false python -m sync.main"
-```
-Note: This requires X11 forwarding or VNC if running remotely.
+**A:** Yes, if you [run it without Docker](#running-without-docker). In Docker the window opens on a
+virtual screen that you can't see, but errors save screenshots to `data/artifacts/screenshots/`.
 
 ---
 

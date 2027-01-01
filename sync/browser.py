@@ -1,14 +1,17 @@
 """Browser launch configuration with stealth settings.
 
-Amazon's auth page blocks standard headless Chromium. This module
-configures Playwright to be harder to detect as automated:
-- Uses Chromium's "new" headless mode (--headless=new) which behaves
-  identically to headed mode
+Amazon's auth page blocks headless Chromium, so the browser is visible by
+default. This module also configures Playwright to be harder to detect as
+automated:
+- When headless is asked for, uses Chromium's "new" headless mode
+  (--headless=new), which behaves more like headed mode
 - Sets a realistic user-agent string
 - Disables automation-revealing flags (navigator.webdriver, etc.)
 """
 
 import logging
+from typing import Optional
+
 from playwright.sync_api import Browser, Playwright
 
 logger = logging.getLogger("sync.browser")
@@ -30,7 +33,9 @@ STEALTH_ARGS = [
 ]
 
 
-def launch_browser(playwright: Playwright, headless: bool = True) -> Browser:
+def launch_browser(
+    playwright: Playwright, headless: bool = False, channel: Optional[str] = None
+) -> Browser:
     """Launch Chromium with stealth settings to avoid bot detection.
 
     When headless=True, uses Chromium's new headless mode which is
@@ -39,6 +44,8 @@ def launch_browser(playwright: Playwright, headless: bool = True) -> Browser:
     Args:
         playwright: Playwright instance
         headless: Whether to run headless
+        channel: Installed browser to use, such as "chrome" or "msedge".
+            Defaults to the Chromium that Playwright downloads.
 
     Returns:
         Browser instance
@@ -55,6 +62,7 @@ def launch_browser(playwright: Playwright, headless: bool = True) -> Browser:
     browser = playwright.chromium.launch(
         headless=False,  # We handle headless via --headless=new arg
         args=args,
+        channel=channel,
     )
 
     return browser

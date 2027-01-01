@@ -16,6 +16,14 @@ class StoryGraphUploadError(SyncError):
     pass
 
 
+class LoginRequiredError(SyncError):
+    """The saved session is gone or expired and there is no password to log in with."""
+
+    def __init__(self, service: str):
+        super().__init__(f"{service} needs you to sign in again")
+        self.service = service
+
+
 class StateError(SyncError):
     """State file corruption or access issues."""
     pass
