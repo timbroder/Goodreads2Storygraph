@@ -100,7 +100,9 @@ def sites(monkeypatch):
     # They have no requests to wait for after loading, and "networkidle" takes half a second to say so
     wait = Page.wait_for_load_state
     monkeypatch.setattr(Page, "wait_for_load_state", lambda page, state=None, **options: wait(page, "load", **options))
-    monkeypatch.setattr(service, "Config", lambda accounts: Config(accounts, sync_delay_min=0, sync_delay_max=0))
+    monkeypatch.setattr(
+        service, "Config", lambda accounts, **options: Config(accounts, sync_delay_min=0, sync_delay_max=0, **options)
+    )
     return fake
 
 
@@ -212,6 +214,25 @@ class TestWholeApp:
         sync_and_wait(main_window)
         assert main_window.message.text() == "1 book copied to StoryGraph."
         assert sites.actions == [{"book": "uuid-3", "shelf": "currently reading"}]
+
+    def test_test_mode_stops_early_and_the_rest_can_follow(self, main_window, sites, monkeypatch):
+        monkeypatch.setattr(window, "TEST_BOOKS", 2)
+        answer_first_sync(monkeypatch, FirstSync.COPY_ALL)
+        sign_in_to_both(main_window)
+        main_window.test_mode.trigger()
+        assert main_window.sync_button.text() == "Sync 2 Books"
+        assert main_window.message.text().startswith("Test mode: syncing will stop after 2 books")
+        sync_and_wait(main_window)
+        assert main_window.message.text() == (
+            "2 books copied to StoryGraph. To copy the rest, untick Test Mode in the File menu, then click Sync Now."
+        )
+        assert len(sites.shelves) == 2
+
+        main_window.test_mode.trigger()
+        assert main_window.sync_button.text() == "Sync Now"
+        sync_and_wait(main_window)
+        assert main_window.message.text() == "1 book copied to StoryGraph."
+        assert len(sites.shelves) == 3
 
     def test_expired_session_asks_user_to_sign_in_again(self, main_window, sites, monkeypatch):
         answer_first_sync(monkeypatch, FirstSync.COPY_ALL)
@@ -483,6 +504,18 @@ class TestWindow:
         assert first.startswith("Tim: Couldn't sign in to StoryGraph")
         assert second == "Ana: 2 books copied to StoryGraph."
         assert tim.needs_sign_in == ["storygraph"] and not tim.last_success and ana.last_success
+
+    def test_daily_sync_ignores_test_mode(self, main_window, monkeypatch):
+        requests = []
+        monkeypatch.setattr(main_window.worker, "sync", requests.extend)
+        account = main_window.settings.accounts[0]
+        account.saved_passwords = ["goodreads", "storygraph"]
+        service.history_file(account).write_text("{}")
+        main_window.test_mode.trigger()
+        main_window._sync_clicked()
+        main_window.settings.auto_sync = True
+        main_window.do_scheduled_work()
+        assert [request.max_books for request in requests] == [window.TEST_BOOKS, None]
 
     def test_daily_sync_covers_only_accounts_that_are_due(self, main_window, monkeypatch):
         synced = []

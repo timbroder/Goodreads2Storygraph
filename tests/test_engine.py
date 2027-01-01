@@ -249,6 +249,16 @@ def test_forced_sync_carries_on_where_it_was_cut_short(sync):
     assert FakeClient.added == ["Four", "One", "Two", "Three"]
 
 
+def test_limit_leaves_the_rest_for_next_time(sync):
+    sync(BOOKS)
+    changed = [book(b["Book Id"], b["Title"], **{"My Rating": "4"}) for b in BOOKS]
+    result = sync(changed, {"max_sync_items": 3})
+    assert (result.synced, result.stopped) == (3, True)
+    result = sync(changed, {"max_sync_items": 3})
+    assert (result.synced, result.stopped) == (1, False)
+    assert FakeClient.added == ["Four"]
+
+
 def test_failed_books_are_retried_only_if_asked(sync):
     FakeClient.outcomes = {"Two": BookNotFoundError("no")}
     sync(BOOKS)

@@ -54,6 +54,12 @@ copies any books that are missing and moves the ones that are further along on G
 "to read" to "currently reading". It leaves books alone if they're further along on StoryGraph, or if
 they're only on StoryGraph, so move those yourself.
 
+### Trying it on a few books
+
+Tick **File > Test Mode: Stop After 5 Books** to check the results before copying everything. It applies
+to each account you sync, but not to the daily sync, and turns itself off when you quit the app. To copy
+the rest, untick it and sync again.
+
 ### More than one person
 
 Click **Add Account** for each person. **Sync Now** and the daily sync go through all of them in turn,

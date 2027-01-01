@@ -42,7 +42,7 @@ class SyncResult:
     synced: int = 0
     failed: List[Tuple[BookRecord, str]] = field(default_factory=list)
     skipped: int = 0  # page would not load; tried again next time
-    stopped: bool = False
+    stopped: bool = False  # before every book was dealt with
 
 
 def sync_csv(
@@ -105,7 +105,8 @@ def sync_csv(
         if len(books) > 20:
             logger.info(f"{prefix}   ... and {len(books) - 20} more")
     else:
-        if config.max_sync_items and len(books) > config.max_sync_items:
+        is_limited = bool(config.max_sync_items) and len(books) > config.max_sync_items
+        if is_limited:
             logger.info(f"{prefix} Limiting to {config.max_sync_items} books (of {len(books)})")
             books = books[:config.max_sync_items]
 
@@ -119,6 +120,7 @@ def sync_csv(
                 client, books, (state or {}).get("books", {}), account.name, config, logger,
                 on_progress, should_stop,
             )
+            result.stopped = result.stopped or is_limited
         finally:
             client.close()
         logger.info(f"{prefix} Sync results: {result.synced} synced, {len(result.failed)} failed")

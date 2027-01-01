@@ -39,6 +39,8 @@ from .worker import UpdateWorker, Worker
 logger = logging.getLogger("sync.desktop")
 
 CHECK_SCHEDULE_EVERY_MS = 10 * 60 * 1000
+TEST_BOOKS = 5  # How many to copy in test mode
+
 STORYGRAPH_EXPORT_LINK = (
     '<a href="https://app.thestorygraph.com/user-export">get a new export from StoryGraph</a>'
 )
@@ -252,6 +254,12 @@ class MainWindow(QMainWindow):
         self.compare_action = QAction("Compare with StoryGraph Again…", self)
         self.compare_action.triggered.connect(self._compare_clicked)
         file_menu.addAction(self.compare_action)
+        file_menu.addSeparator()
+        # Not remembered when the app closes, so that it can't be left on by mistake
+        self.test_mode = QAction(f"Test Mode: Stop After {TEST_BOOKS} Books", self)
+        self.test_mode.setCheckable(True)
+        self.test_mode.toggled.connect(lambda: self._show_message(""))
+        file_menu.addAction(self.test_mode)
 
         help_menu = self.menuBar().addMenu("Help")
         self.check_updates_action = QAction("Check for Updates", self)
@@ -298,6 +306,8 @@ class MainWindow(QMainWindow):
         ready = [account for account in self.settings.accounts if service.is_ready(account)]
         self.add_button.setEnabled(not busy)
         self.sync_button.setEnabled(bool(ready) and not busy)
+        self.sync_button.setText(f"Sync {TEST_BOOKS} Books" if self.test_mode.isChecked() else "Sync Now")
+        self.test_mode.setEnabled(not busy)
         self.sync_file_action.setEnabled(bool(self._accounts_for_file()) and not busy)
         self.compare_action.setEnabled(bool(self._accounts_to_compare()) and not busy)
         self.stop_button.setVisible(syncing)
@@ -311,7 +321,10 @@ class MainWindow(QMainWindow):
             elif not ready:
                 self.message.setText("Sign in to both sites to get started.")
             else:
-                self.message.setText("Ready to sync.")
+                self.message.setText(
+                    f"Test mode: syncing will stop after {TEST_BOOKS} books for each account."
+                    if self.test_mode.isChecked() else "Ready to sync."
+                )
 
     def _refresh_card(self, card: AccountCard, busy: bool) -> None:
         account = card.account
@@ -489,6 +502,9 @@ class MainWindow(QMainWindow):
                 request.first_sync = dialog.choice
                 request.storygraph_csv = dialog.storygraph_csv
 
+            if self.test_mode.isChecked() and not automatic:
+                request.max_books = TEST_BOOKS
+
         self._automatic = automatic
         self._outcomes = []
         self.worker.sync(requests)
@@ -543,8 +559,9 @@ class MainWindow(QMainWindow):
     def _on_sync_done(self) -> None:
         self._syncing = None
         self.worker.wait(30)  # It has reported back, so this is only a moment
+        testing = self.test_mode.isChecked() and not self._automatic
         message = "\n".join(
-            self._with_name(account, describe_outcome(outcome)) for account, outcome in self._outcomes
+            self._with_name(account, describe_outcome(outcome, testing)) for account, outcome in self._outcomes
         )
         self._show_message(message)
         if self.isHidden() and any(self._is_news(outcome) for _, outcome in self._outcomes):
@@ -676,7 +693,7 @@ class MainWindow(QMainWindow):
             )
 
 
-def describe_outcome(outcome: Outcome) -> str:
+def describe_outcome(outcome: Outcome, testing: bool = False) -> str:
     """Sum up how a sync went in a sentence or two."""
     if isinstance(outcome, Exception):
         return service.explain(outcome)
@@ -685,7 +702,9 @@ def describe_outcome(outcome: Outcome) -> str:
     parts = [f"{_count(outcome.synced)} copied to StoryGraph."]
     if outcome.failed:
         parts.append(f"{_count(len(outcome.failed))} couldn't be copied.")
-    if outcome.stopped:
+    if outcome.stopped and testing:
+        parts.append("To copy the rest, untick Test Mode in the File menu, then click Sync Now.")
+    elif outcome.stopped:
         parts.append("Click Sync Now to carry on with the rest.")
     elif outcome.skipped:
         parts.append(f"{_count(outcome.skipped)} didn't load and will be tried again next time.")

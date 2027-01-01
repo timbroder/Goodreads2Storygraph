@@ -223,6 +223,7 @@ class SyncRequest:
     goodreads_csv: Optional[str] = None  # Use this export instead of downloading one
     first_sync: Optional[FirstSync] = None
     storygraph_csv: Optional[str] = None  # For FirstSync.COMPARE
+    max_books: Optional[int] = None  # Stop after this many
 
 
 def history_file(account: Account) -> Path:
@@ -280,7 +281,7 @@ def _run_sync(
         for site in SITES
         for login in (account.emails.get(site.key, ""), _password(account, site))
     ))
-    config = Config([logins])
+    config = Config([logins], max_sync_items=request.max_books)
 
     on_stage("Getting ready…")
     with sync_playwright() as playwright:
