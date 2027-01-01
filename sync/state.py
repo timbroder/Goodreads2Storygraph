@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -117,7 +117,7 @@ def mark_book_synced(account_name: str, book_id: str, row_hash: str, date_read: 
         account_name: Account the book was synced for
         book_id: Goodreads book ID
         row_hash: From BookRecord.row_hash()
-        date_read: The latest read date StoryGraph has been sent, if any
+        date_read: The latest read date StoryGraph has, as far as we know
     """
     state = load_state(account_name)
     if state is None:
@@ -164,6 +164,20 @@ def is_date_sent(book: BookRecord, synced_book: Optional[dict]) -> bool:
         return synced_book["date_read"] == book.date_read
     # Synced before dates were recorded. If nothing has changed, the date hasn't either.
     return synced_book.get("row_hash") == book.row_hash()
+
+
+def unsent_date_day(synced_book: Optional[dict]) -> Optional[date]:
+    """
+    The day a book was copied without its read date, or None if that didn't happen.
+
+    StoryGraph may have used that day as the read date.
+    """
+    if not synced_book or synced_book.get("date_read") != "":
+        return None
+    try:
+        return datetime.fromisoformat(synced_book.get("last_synced", "")).date()
+    except ValueError:
+        return None  # Not copied by us
 
 
 def mark_book_failed(account_name: str, book_id: str, row_hash: str, error: str) -> None:

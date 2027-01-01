@@ -41,7 +41,8 @@ def is_same_title(a: str, b: str) -> bool:
     full_a, full_b = _words(plain_title(a)), _words(plain_title(b))
     if full_a == full_b or full_a == _words(main_title(b)) or full_b == _words(main_title(a)):
         return True
-    same_numbers = re.findall(r"\d+", full_a) == re.findall(r"\d+", full_b)
+    number = r"\d+|\b[ivx]+\b"  # Including "Volume II"
+    same_numbers = re.findall(number, full_a) == re.findall(number, full_b)
     return same_numbers and SequenceMatcher(None, full_a, full_b).ratio() >= 0.8
 
 

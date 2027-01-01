@@ -435,9 +435,9 @@ Sending them added a second read to each book, so it's switched off for now.
 ## FAQ
 
 ### Q: Will this create duplicate books in StoryGraph?
-**A:** Books aren't added twice, but earlier versions added a second *read* to books that have a read
-date, so StoryGraph lists those books more than once. Current versions don't. Until that's fixed properly,
-read dates aren't copied.
+**A:** No. Earlier versions added a second *read* to books that have a read date, so StoryGraph listed those
+books more than once. Current versions correct the date of the read that's already there. They only add a
+read if Goodreads says you've read the book more times than StoryGraph does.
 
 ### Q: How often should I run the sync?
 **A:** Once daily is recommended (default: 3 AM). More frequent syncing increases CAPTCHA and rate limit risks.

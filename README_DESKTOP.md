@@ -37,8 +37,8 @@ browser window that opens. The window closes by itself when you're done. If it s
 Copying takes around half a minute per book, so a big library can take hours the first time. You can
 stop whenever you like and carry on later. After that, only new and changed books are copied.
 
-Read dates aren't copied at the moment. StoryGraph counted each one as reading the book again, so
-that's switched off until it's fixed.
+Read dates are copied too. If you've already given a book a different date on StoryGraph, the app
+leaves yours alone.
 
 While it syncs, a browser window opens and works by itself. You can put other windows in front of it
 and carry on using your computer, but don't close or minimize it.

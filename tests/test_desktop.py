@@ -1,5 +1,6 @@
 """Tests for the desktop app, using the real window and a real browser on fake sites."""
 
+import json
 import os
 import plistlib
 import sys
@@ -195,7 +196,7 @@ class TestWholeApp:
         assert main_window.message.text() == "2 books copied to StoryGraph. 1 book couldn't be copied."
         assert main_window.failed_button.isVisible()
         assert {"book": "uuid-1", "shelf": "read"} in sites.actions
-        assert not [a for a in sites.actions if "finished" in a]  # It would count as a reread
+        assert sites.reads["uuid-1"] == ["2024/03/09"]  # Not today
         assert {"book": "uuid-1", "stars": "5", "review": "Très bien – 五"} in sites.actions
         assert {"book": "uuid-2", "shelf": "to read"} in sites.actions
 
@@ -313,7 +314,7 @@ class TestWholeApp:
         assert sites.actions == []
         sites.books[1] = book("2", "Emma", shelf="read")
         assert do_sync(account).synced == 1
-        assert sites.actions == [{"book": "uuid-2", "shelf": "read"}]
+        assert sites.shelves == {"uuid-2": "read"}
 
     def test_from_files(self, account, sites, tmp_path):
         assert service.sign_in(account, STORYGRAPH, Event(), Event(), on_download=lambda: None)
@@ -339,6 +340,21 @@ class TestWholeApp:
         assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
         assert sites.shelves == {"uuid-1": "read", "uuid-2": "to read", "uuid-3": "currently reading"}
 
+    @pytest.mark.parametrize("shelf_forms, succeeds", [(True, True), (False, False)])
+    def test_rereading(self, signed_in, sites, shelf_forms, succeeds):
+        """StoryGraph has another name for this, so only the form shows which shelf it is."""
+        sites.shelf_forms = shelf_forms
+        sites.books = [book("1", "Dune", shelf="currently-reading")]
+        sites.shelves["uuid-1"] = "read"
+        assert len(do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed) == (not succeeds)
+        assert sites.shelves["uuid-1"] == ("currently reading" if succeeds else "read")
+
+    def test_shelves_without_forms(self, signed_in, sites):
+        sites.shelf_forms = False
+        sites.shelves["uuid-3"] = "to read"
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
+        assert sites.shelves == {"uuid-1": "read", "uuid-2": "to read", "uuid-3": "currently reading"}
+
     def test_finds_books_by_title_without_mixing_up_a_series(self, signed_in, sites):
         sites.books = [
             book("1", "Julie of the Wolves (Julie of the Wolves, #1)", ISBN13=""),
@@ -347,30 +363,70 @@ class TestWholeApp:
         assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
         assert sites.shelves == {"uuid-1": "read", "uuid-2": "currently reading"}
 
+    def test_exact_title_is_chosen_over_a_similar_one(self, signed_in, sites):
+        sites.books = [
+            book("1", "The Macross Saga: Doomsday Two", ISBN13=""), book("2", "The Macross Saga: Doomsday", ISBN13=""),
+        ]
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
+        assert sites.shelves == {"uuid-1": "read", "uuid-2": "read"}
+
     def test_other_books_by_the_author_are_not_used_instead(self, signed_in, sites):
         sites.books = [book("1", "Emma Two", ISBN13=""), book("2", "Emma", ISBN13="")]
         sites.missing_from_storygraph = {"2"}
         assert [b.title for b, _ in do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed] == ["Emma"]
         assert sites.shelves == {"uuid-1": "read"}
 
-    def test_date_is_sent_unless_it_would_be_a_reread(self, signed_in, sites):
-        do_sync(signed_in, first_sync=FirstSync.COPY_ALL)
-        assert not [a for a in sites.actions if "finished" in a]
-        assert load_state("a1")["books"]["1"]["date_read"] == ""  # So it can be sent later
+    @pytest.mark.parametrize("reads, shelf, expected", [
+        ([], None, ["2024/03/09"]),
+        ([("", "")], "read", ["2024/03/09"]),
+        ([("", "2024/03/09")], "read", ["2024/03/09"]),
+        ([("", "2024/03/09")], "to read", ["2024/03/09"]),  # Changing the shelf adds a read
+        ([("2024/03/01", "")], "currently reading", ["2024/03/01-2024/03/09"]),
+        ([("2025/01/01", "")], "currently reading", ["2024/03/09"]),  # Can't start after finishing
+        ([("", "2020/05/05")], "read", ["2020/05/05"]),  # Not ours to change
+    ])
+    def test_dates_are_copied_without_adding_reads(self, signed_in, sites, reads, shelf, expected):
+        sites.books = [book("1", "Dune", **{"Date Read": "2024/03/09"})]
+        for start, finish in reads:
+            sites.add_read("uuid-1", start, finish)
+        if shelf:
+            sites.shelves["uuid-1"] = shelf
+        for force in (False, True):
+            result = do_sync(signed_in, first_sync=None if force else FirstSync.COPY_ALL)
+            assert result.failed == []
+            assert sites.reads == {"uuid-1": expected}
+            assert sites.shelves == {"uuid-1": "read"}
+            assert load_state("a1")["books"]["1"]["date_read"] == "2024/03/09"
+            state = load_state("a1")
+            state["books"]["1"].update(row_hash="", date_read="")  # Send it all again
+            storage_file = service.history_file(signed_in)
+            storage_file.write_text(json.dumps(state))
 
-        sites.add_read_button = "Add read"
-        sites.books[0] = {**sites.books[0], "My Rating": "4"}
-        do_sync(signed_in)
-        assert [a for a in sites.actions if "finished" in a] == [{"book": "uuid-1", "finished": "2024-3-9"}]
-
-    def test_date_that_cannot_be_entered_is_recorded(self, signed_in, sites, data_dir, monkeypatch):
-        monkeypatch.setattr(storygraph, "ACTION_TIMEOUT_MS", 300)
-        sites.add_read_button = "Add read"
-        sites.last_year = 2023
+    def test_book_without_a_date_is_not_given_todays(self, signed_in, sites):
+        sites.books = [book("1", "Dune")]
         assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
-        assert not [a for a in sites.actions if "finished" in a]
+        assert sites.reads == {"uuid-1": [""]}
+
+    def test_reading_a_book_again(self, signed_in, sites):
+        sites.books = [book("1", "Dune", **{"Date Read": "2024/03/09", "Read Count": "1"})]
+        do_sync(signed_in, first_sync=FirstSync.COPY_ALL)
+        sites.books = [book("1", "Dune", **{"Date Read": "2026/04/05", "Read Count": "2"})]
+        do_sync(signed_in)
+        assert sites.reads == {"uuid-1": ["2024/03/09", "2026/04/05"]}
+        sites.books = [book("1", "Dune", **{"Date Read": "2026/04/06", "Read Count": "2"})]  # Corrected
+        do_sync(signed_in)
+        assert sites.reads == {"uuid-1": ["2024/03/09", "2026/04/06"]}
+
+    def test_date_that_cannot_be_saved_is_corrected_later(self, signed_in, sites, data_dir):
+        sites.dates_work = False
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
         assert load_state("a1")["books"]["1"]["date_read"] == ""
         assert list(data_dir.rglob("*date_not_set*"))  # A picture of the page, to see what was wrong
+
+        sites.dates_work = True
+        sites.books[0] = {**sites.books[0], "My Rating": "4"}
+        do_sync(signed_in)
+        assert sites.reads["uuid-1"] == ["2024/03/09"]
 
 
 class TestWindow:

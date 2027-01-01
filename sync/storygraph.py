@@ -5,9 +5,9 @@ import random
 import re
 import time
 import warnings
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, Optional, Set
+from typing import Callable, List, Optional, Set
 from urllib.parse import urlencode
 
 from playwright.sync_api import Browser, Locator, Page
@@ -20,6 +20,7 @@ from .exceptions import (
 )
 from .models import BookRecord, is_same_title, main_title, plain_title
 from .paths import artifacts_dir, state_dir
+from .read_history import Read, ReadHistory, choose_step, parse_date
 from .selectors import StoryGraphSelectors
 
 
@@ -203,28 +204,44 @@ class StoryGraphClient:
 
         best = book_panes.first
         if title:
-            best = next((p for p in book_panes.all() if self._shows_title(p, title)), None)
+            # A book with exactly this title is better than one that's only similar
+            panes = book_panes.all()
+            best = next((p for p in panes if self._shows_title(p, title, exactly=True)), None)
+            best = best or next((p for p in panes if self._shows_title(p, title)), None)
             if best is None:
                 logger.info(f"None of the {book_panes.count()} results for '{search_term}' has the right title")
                 return None
         return best.get_attribute(StoryGraphSelectors.BOOK_PANE_DATA_ID)
 
-    def _shows_title(self, pane: Locator, title: str) -> bool:
+    def _shows_title(self, pane: Locator, title: str, exactly: bool = False) -> bool:
         """Check for a title in a search result. The series and author are on other lines."""
         lines = pane.inner_text(timeout=ACTION_TIMEOUT_MS).splitlines()
+        if exactly:
+            return any(plain_title(title).lower() == line.strip().lower() for line in lines)
         return any(is_same_title(title, line) for line in lines if line.strip())
 
-    def add_book(self, book: BookRecord, send_date: bool = True) -> bool:
+    @property
+    def _history(self) -> ReadHistory:
+        return ReadHistory(self.page)
+
+    def add_book(
+        self,
+        book: BookRecord,
+        send_date: bool = True,
+        copied_on: Optional[date] = None,
+        earlier_date: str = "",
+    ) -> bool:
         """
         Add or update a single book on StoryGraph with full metadata.
 
         Args:
             book: BookRecord with the book's metadata
-            send_date: Whether to add the read date. StoryGraph keeps a list of reads,
-                so sending the same date again adds a second one.
+            send_date: Whether StoryGraph still needs the read date
+            copied_on: The day the book was last copied, if its date wasn't saved then
+            earlier_date: The read date StoryGraph was sent before, if any
 
         Returns:
-            True if the read date was added
+            True if the read date has been dealt with
 
         Raises:
             BookNotFoundError: If book cannot be found on StoryGraph
@@ -245,25 +262,39 @@ class StoryGraphClient:
 
         try:
             # Step 2: Set shelf (this also adds the book to library if not already there)
-            self._set_shelf(uuid, book.storygraph_shelf())
+            shelf = book.storygraph_shelf()
+            current_shelf = self._open_book(uuid)
+            is_moving = current_shelf != shelf
+            reads_before = None
+            if is_moving:
+                if shelf == "read":
+                    reads_before = self._history.load(uuid)
+                    if reads_before is None:
+                        copied_on = date.today()  # The next best way to tell which read we add
+                self._set_shelf(uuid, shelf, in_library=current_shelf is not None)
+            else:
+                logger.debug(f"Book already on shelf: {shelf}")
 
-            # Step 3: Set rating (if non-zero)
+            # Step 3: Set the read date. If Goodreads has none, StoryGraph shouldn't make one
+            # up, except that a book finished since the last sync was finished about now.
+            date_sent = False
+            if book.exclusive_shelf == "read" and (
+                (send_date and book.date_read)
+                or (is_moving and not book.date_read and current_shelf != "currently reading")
+            ):
+                date_sent = self._set_date(uuid, book, reads_before, copied_on, earlier_date)
+
+            # Step 4: Set rating (if non-zero)
             if book.my_rating > 0:
                 # With a review as well, _set_review submits both together
                 self._set_rating(uuid, book.my_rating, submit=not book.my_review)
 
-            # Step 4: Set review (if non-empty)
+            # Step 5: Set review (if non-empty)
             if book.my_review:
                 self._set_review(uuid, book.my_review, book.my_rating)
 
-            # Step 5: Add read date (if available and shelf is "read"). This comes last
-            # because a book that fails is tried again, which would add the date twice.
-            date_added = False
-            if send_date and book.date_read and book.exclusive_shelf == "read":
-                date_added = self._set_dates(uuid, book.date_read)
-
             logger.info(f"Successfully synced: {book.title}")
-            return date_added
+            return date_sent
 
         except BookSyncError:
             raise
@@ -271,35 +302,31 @@ class StoryGraphClient:
             self._save_screenshot(f"sync_failed_{uuid[:8]}")
             raise BookSyncError(f"Failed to sync '{book.title}': {e}")
 
-    def _set_shelf(self, uuid: str, shelf: str) -> None:
-        """Navigate to book page and set the shelf.
+    def _open(self, url: str) -> None:
+        """Go to a page and wait until it's ready to use."""
+        self.page.goto(url)
+        self.page.wait_for_load_state("networkidle")
+        self.page.wait_for_timeout(1000)
+        # The cookie notice stays over part of the page, so clicks there don't arrive
+        self.page.evaluate("document.querySelector('#cookies-popup')?.remove()")
+
+    def _open_book(self, uuid: str) -> Optional[str]:
+        """Go to a book's page. Returns the shelf it's on, or None if it isn't in the library."""
+        self._open(f"{StoryGraphSelectors.BOOK_PAGE_URL}/{uuid}")
+        label = self.page.locator("button.read-status-label").first
+        return label.text_content().strip().lower() if label.count() > 0 else None
+
+    def _set_shelf(self, uuid: str, shelf: str, in_library: bool) -> None:
+        """Choose a shelf on the book page, which must be open.
 
         StoryGraph DOM structure for shelf controls:
         - Status button: button.read-status-label (text = current shelf name)
         - Chevron: button:has-text("Expand dropdown menu") inside div.dropdown
-        - Dropdown options: button:text-is("read"), button:text-is("to read"), etc.
+        - Dropdown options: a form for each shelf, with the shelf in its address
         - For books not in library: button "Add to your To-Read Pile" with similar dropdown
         """
-        book_url = f"{StoryGraphSelectors.BOOK_PAGE_URL}/{uuid}"
-        self.page.goto(book_url)
-        self.page.wait_for_load_state("networkidle")
-        self.page.wait_for_timeout(1000)
-
-        target = shelf  # "read", "to read", "currently reading", "did not finish"
-
-        # Check if already on the correct shelf via the status label button
-        status_btn = self.page.locator("button.read-status-label").first
-        try:
-            if status_btn.count() > 0:
-                current_shelf = status_btn.text_content().strip().lower()
-                if current_shelf == target:
-                    logger.debug(f"Book already on shelf: {shelf}")
-                    return
-        except Exception:
-            pass
-
         # Case 1: Book is already in library (has status label + dropdown)
-        if status_btn.count() > 0:
+        if in_library:
             try:
                 # Shortcut: "Mark as finished" for read shelf
                 if shelf == "read":
@@ -312,7 +339,7 @@ class StoryGraphClient:
                         logger.debug("Marked as finished (read)")
                         return
 
-                if self._choose_from_shelf_menu(shelf):
+                if self._choose_from_shelf_menu(uuid, shelf):
                     return
             except Exception as e:
                 logger.warning(f"Could not change the shelf: {e}")
@@ -322,13 +349,13 @@ class StoryGraphClient:
         # (no button.read-status-label exists for non-library books)
         add_button = self.page.locator('button.read-status-button:visible').first
         try:
-            if status_btn.count() == 0 and add_button.count() > 0:
+            if not in_library and add_button.count() > 0:
                 if shelf == "to read":
                     add_button.click()
                     self.page.wait_for_timeout(1500)
                     logger.debug("Added to To-Read")
                     return
-                elif self._choose_from_shelf_menu(shelf):
+                elif self._choose_from_shelf_menu(uuid, shelf):
                     return
         except Exception as e:
             logger.warning(f"Could not add to the library: {e}")
@@ -336,7 +363,7 @@ class StoryGraphClient:
         self._save_evidence("shelf_not_set")
         raise BookSyncError(f"Could not set shelf to '{shelf}' for book {uuid}")
 
-    def _choose_from_shelf_menu(self, shelf: str) -> bool:
+    def _choose_from_shelf_menu(self, uuid: str, shelf: str) -> bool:
         """Open the menu next to a book's shelf and choose another. Returns False if it isn't there."""
         menu = self.page.locator("div.dropdown button.expand-dropdown-button:visible").first
         if menu.count() == 0:
@@ -344,11 +371,16 @@ class StoryGraphClient:
         menu.click(timeout=ACTION_TIMEOUT_MS)
         self.page.wait_for_timeout(500)
 
-        # Capitals and wording vary. Match the whole label, because "read" is also
-        # part of "to read" and "currently reading".
+        # Capitals and wording vary: "currently reading" is "Rereading" if the book has been
+        # read. So look at where the button leads first. Failing that, match the whole label,
+        # because "read" is also part of "to read" and "currently reading".
         label = re.compile(rf"^\s*(mark (book )?as )?{re.escape(shelf)}\s*$", re.IGNORECASE)
-        for buttons in ("button.read-status-button:visible", "button:visible"):
-            option = self.page.locator(buttons).filter(has_text=label).first
+        form = f'form[action*="book_id={uuid}"][action*="status={shelf.replace(" ", "-")}"]'
+        for option in (
+            self.page.locator(f"{form} button:visible").first,
+            self.page.locator("button.read-status-button:visible").filter(has_text=label).first,
+            self.page.locator("button:visible").filter(has_text=label).first,
+        ):
             if option.count() > 0:
                 option.click(timeout=ACTION_TIMEOUT_MS)
                 self.page.wait_for_timeout(1500)
@@ -365,10 +397,7 @@ class StoryGraphClient:
 
         Returns True if successfully on the review page.
         """
-        book_url = f"{StoryGraphSelectors.BOOK_PAGE_URL}/{uuid}"
-        self.page.goto(book_url)
-        self.page.wait_for_load_state("networkidle")
-        self.page.wait_for_timeout(1000)
+        self._open_book(uuid)
 
         # Find the review link by href pattern (the link text may be empty
         # or in a child element, so text matching is unreliable)
@@ -389,9 +418,7 @@ class StoryGraphClient:
 
         # Fallback: try direct URL with return_to
         review_url = f"{StoryGraphSelectors.REVIEW_URL}?book_id={uuid}&return_to=%2Fbooks%2F{uuid}"
-        self.page.goto(review_url)
-        self.page.wait_for_load_state("networkidle")
-        self.page.wait_for_timeout(1000)
+        self._open(review_url)
         if "book_reviews/" in self.page.url:
             logger.debug("Redirected to community reviews — review already exists")
             return False
@@ -465,65 +492,37 @@ class StoryGraphClient:
         else:
             logger.warning("Review submit button not found")
 
-    def _set_dates(self, uuid: str, date_read: str) -> bool:
-        """Navigate to read history page and add a read with this finish date.
+    def _set_date(
+        self,
+        uuid: str,
+        book: BookRecord,
+        reads_before: Optional[List[Read]],
+        copied_on: Optional[date],
+        earlier_date: str,
+    ) -> bool:
+        """Make StoryGraph's list of reads agree with the date on Goodreads.
 
-        Does nothing if that would be a reread. Marking a book as read already counts
-        as one, so adding the date this way made StoryGraph list the book twice.
-
-        Returns True if the date was submitted.
+        Returns False if that should be tried again another time.
         """
-        if not date_read:
+        finished = parse_date(book.date_read)
+        if book.date_read and not finished:
+            logger.warning(f"Cannot parse date: {book.date_read}")
             return False
-
-        # Parse the date (Goodreads format: YYYY/MM/DD or YYYY-MM-DD)
         try:
-            date_read_clean = date_read.replace("/", "-").strip()
-            parts = date_read_clean.split("-")
-            if len(parts) != 3:
-                logger.warning(f"Cannot parse date: {date_read}")
-                return False
-            year, month, day = parts[0], str(int(parts[1])), str(int(parts[2]))
-        except (ValueError, IndexError):
-            logger.warning(f"Cannot parse date: {date_read}")
-            return False
-
-        history_url = f"{StoryGraphSelectors.READ_INSTANCES_URL}?book_id={uuid}"
-        self.page.goto(history_url)
-        self.page.wait_for_load_state("networkidle")
-        self.page.wait_for_timeout(500)
-
-        try:
-            # Set finish date fields
-            finish_day = self.page.locator(StoryGraphSelectors.READ_FINISH_DAY)
-            finish_month = self.page.locator(StoryGraphSelectors.READ_FINISH_MONTH)
-            finish_year = self.page.locator(StoryGraphSelectors.READ_FINISH_YEAR)
-
-            submit = self.page.locator(StoryGraphSelectors.READ_HISTORY_SUBMIT).first
-            if submit.count() > 0:
-                label = submit.get_attribute("value") or submit.inner_text()
-                if "reread" in label.lower():
-                    logger.info(f"Did not send the read date {date_read}, because it would add a second read")
-                    return False
-
-            if finish_day.count() > 0:
-                finish_day.select_option(day, timeout=ACTION_TIMEOUT_MS)
-                finish_month.select_option(month, timeout=ACTION_TIMEOUT_MS)
-                finish_year.select_option(year, timeout=ACTION_TIMEOUT_MS)
-                logger.debug(f"Set finish date: {year}-{month}-{day}")
-
-                # Submit the form
-                if submit.count() > 0 and submit.is_visible():
-                    submit.click()
-                    self.page.wait_for_timeout(1000)
-                    logger.debug("Submitted read history")
+            reads = self._history.load(uuid)
+            if reads is not None:
+                step = choose_step(
+                    reads, finished, book.read_count, reads_before, copied_on, parse_date(earlier_date)
+                )
+                logger.debug(f"Reads: {[read.text for read in reads]}. To get {finished}: {step}")
+                if self._history.apply(uuid, step, finished):
                     return True
-                logger.warning("Read history submit button not found")
-            else:
-                logger.warning("Read history date fields not found")
+            logger.warning(f"Could not set the read date of '{book.title}'")
         except Exception as e:
-            logger.warning(f"Could not set read dates: {e}")
-        self._save_evidence("date_not_set")
+            logger.warning(f"Could not set the read date of '{book.title}': {e}")
+        if "date_not_set" not in self._evidence_saved:
+            self._open(f"{StoryGraphSelectors.READ_INSTANCES_URL}?book_id={uuid}")
+            self._save_evidence("date_not_set")
         return False
 
     def wait_with_jitter(

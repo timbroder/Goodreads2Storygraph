@@ -238,6 +238,7 @@ class TestDeltaResult:
     ("Saga (Volume 2)", "Saga (Volume 3)", False),
     ("Beard Science (Winston Brothers, #3)", "Beard in Mind", False),
     ("Dune (Dune, #1)", "Dune #2", False),
+    ("Critical Role: Vox Machina Origins Volume II", "Critical Role: Vox Machina Origins Volume III", False),
 ])
 def test_is_same_title(goodreads, storygraph, same):
     assert is_same_title(goodreads, storygraph) == same

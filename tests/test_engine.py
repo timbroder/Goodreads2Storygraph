@@ -2,6 +2,7 @@
 
 import json
 import logging
+from datetime import date
 
 import pytest
 from playwright.sync_api import Error as BrowserError
@@ -21,6 +22,7 @@ class FakeClient:
     outcomes = {}
     added = []
     dates_added = []
+    replacing = []  # For each book, what is known about the date it may have on StoryGraph
     can_add_dates = True
 
     def __init__(self, *args):
@@ -29,8 +31,9 @@ class FakeClient:
     def login(self):
         pass
 
-    def add_book(self, record, send_date=True):
+    def add_book(self, record, send_date=True, copied_on=None, earlier_date=""):
         FakeClient.added.append(record.title)
+        FakeClient.replacing.append((copied_on, earlier_date))
         if record.title in FakeClient.outcomes:
             raise FakeClient.outcomes[record.title]
         if send_date and record.date_read and FakeClient.can_add_dates:
@@ -50,7 +53,7 @@ def fake_client(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_PATH", str(tmp_path))
     monkeypatch.setattr(engine, "StoryGraphClient", FakeClient)
     FakeClient.outcomes, FakeClient.added = {}, []
-    FakeClient.dates_added, FakeClient.can_add_dates = [], True
+    FakeClient.dates_added, FakeClient.replacing, FakeClient.can_add_dates = [], [], True
 
 
 @pytest.fixture
@@ -189,6 +192,27 @@ class TestSeedState:
         assert FakeClient.added == ["One"]  # The second time
         assert FakeClient.dates_added == ["2024/01/02"]
 
+    @pytest.mark.parametrize("status, dates_read, is_sent", [
+        ("read", "", True),
+        ("read", "2026/12/29", True),
+        ("read", "2026/12/29, 2024/01/02", False),
+        ("read", "2023/12/30-2024/01/02", False),
+        ("did-not-finish", "", False),  # Sending it would also change its shelf
+    ])
+    def test_comparing_sends_dates_that_could_not_be_copied(self, sync, tmp_path, status, dates_read, is_sent):
+        books = [book("1", "One", **{"Date Read": "2024/01/02"})]
+        FakeClient.can_add_dates = False
+        sync(books)
+        storygraph = tmp_path / "storygraph.csv"
+        storygraph.write_text(f'Title,ISBN/UID,Read Status,Dates Read\nOne,,{status},"{dates_read}"\n', encoding="utf-8")
+        assert seed_state(str(tmp_path / "library.csv"), str(storygraph)) == 0
+        FakeClient.can_add_dates, FakeClient.replacing = True, []
+        assert sync(books).synced == is_sent
+        assert FakeClient.dates_added == (["2024/01/02"] if is_sent else [])
+        if is_sent:  # StoryGraph may have used the day it was copied
+            assert abs((FakeClient.replacing[0][0] - date.today()).days) <= 1
+        assert sync(books).synced == 0
+
     def test_rejects_a_goodreads_export_given_as_the_storygraph_one(self, goodreads):
         assert seed_state(goodreads, goodreads) == 1
         assert load_state("default") is None
@@ -234,6 +258,7 @@ def test_read_date_is_added_once(sync):
     assert FakeClient.dates_added == ["2024/02/03"]
     sync(dune(**{"Date Read": "2026/05/06"}))  # Read it again
     assert FakeClient.dates_added == ["2024/02/03", "2026/05/06"]
+    assert FakeClient.replacing[-1] == (None, "2024/02/03")
 
 
 def test_read_date_that_was_not_saved_is_sent_next_time(sync):

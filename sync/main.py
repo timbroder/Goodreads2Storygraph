@@ -245,8 +245,9 @@ def _load_storygraph_books(storygraph_csv: str) -> tuple[dict, dict]:
     Parse a StoryGraph export CSV.
 
     Returns:
-        Tuple of (statuses by ISBN, statuses by normalized title). If a book is there
-        more than once, it has the status that is furthest along.
+        Tuple of (books by ISBN, books by normalized title), where each book is its
+        status and the dates it was finished. If a book is there more than once, it has
+        the status that is furthest along, and all the dates.
 
     Raises:
         SyncError: If the file is not a StoryGraph export
@@ -255,9 +256,10 @@ def _load_storygraph_books(storygraph_csv: str) -> tuple[dict, dict]:
     isbns = {}
     titles = {}
 
-    def add(statuses: dict, key: str, status: str) -> None:
-        if key not in statuses or _PROGRESS.get(status, -1) > _PROGRESS.get(statuses[key], -1):
-            statuses[key] = status
+    def add(books: dict, key: str, status: str, dates: set) -> None:
+        known_status, known_dates = books.get(key, (status, set()))
+        further = max(known_status, status, key=lambda s: _PROGRESS.get(s, -1))
+        books[key] = (further, known_dates | dates)
 
     with open(storygraph_csv, "r", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
@@ -269,10 +271,12 @@ def _load_storygraph_books(storygraph_csv: str) -> tuple[dict, dict]:
             isbn = row.get("ISBN/UID", "").strip()
             title = row.get("Title", "").strip()
             status = (row.get("Read Status") or "").strip().lower().replace(" ", "-")
+            # Each is a date, or the dates it was started and finished with "-" between them
+            dates = {d.split("-")[-1].strip() for d in (row.get("Dates Read") or "").split(",") if d.strip()}
             if isbn:
-                add(isbns, isbn, status)
+                add(isbns, isbn, status, dates)
             if title:
-                add(titles, _title_key(title), status)
+                add(titles, _title_key(title), status, dates)
     return isbns, titles
 
 
@@ -294,8 +298,8 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
 
     If a StoryGraph CSV is provided, only books found on both platforms
     (matched by ISBN or title) are marked as synced. Unmatched Goodreads
-    books, and books that are further along on Goodreads, are left as "new"
-    so they'll be synced on the next run.
+    books, books that are further along on Goodreads, and books whose read date
+    couldn't be copied before, are left to be synced on the next run.
 
     If no StoryGraph CSV is provided, ALL Goodreads books are marked as
     synced (use this only if you're sure everything is already on StoryGraph).
@@ -324,31 +328,39 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
         synced_before = (load_state(account_name) or {}).get("books", {})
         books_synced = {}
         books_new = []
-        behind = 0
+        behind = undated = 0
         for book_id, book in csv_books.items():
             if storygraph_csv:
                 # Check if this book exists on StoryGraph
-                status = None
+                status, dates = None, set()
                 if book.isbn13 and book.isbn13 in sg_isbns:
-                    status = sg_isbns[book.isbn13]
+                    status, dates = sg_isbns[book.isbn13]
                 elif book.isbn and book.isbn in sg_isbns:
-                    status = sg_isbns[book.isbn]
+                    status, dates = sg_isbns[book.isbn]
                 elif _title_key(book.title) in sg_titles:
-                    status = sg_titles[_title_key(book.title)]
+                    status, dates = sg_titles[_title_key(book.title)]
 
                 if status is None:
                     books_new.append(book)
                 elif _is_behind(book, status):
                     books_new.append(book)
                     behind += 1
+                elif (
+                    book.exclusive_shelf == status == "read"
+                    and book.date_read and book.date_read not in dates
+                    and synced_before.get(book_id, {}).get("date_read") == ""
+                ):
+                    books_new.append(book)  # We couldn't copy its date before
+                    undated += 1
                 else:
                     books_synced[book_id] = {
                         "row_hash": book.row_hash(),
                         "last_synced": "seeded",
                         "status": "synced",
                     }
-                    # Keep the record of which dates were sent, and which couldn't be
-                    if "date_read" in synced_before.get(book_id, {}):
+                    if book.date_read and book.date_read in dates:
+                        books_synced[book_id]["date_read"] = book.date_read
+                    elif "date_read" in synced_before.get(book_id, {}):
                         books_synced[book_id]["date_read"] = synced_before[book_id]["date_read"]
             else:
                 # No StoryGraph CSV — mark everything as synced
@@ -375,7 +387,8 @@ def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str
 
         logging.getLogger("sync").info(
             f"[{account_name}] Compared {len(csv_books)} books: {already_there} already there, "
-            f"{behind} on an earlier shelf, {len(books_new) - behind} missing"
+            f"{behind} on an earlier shelf, {undated} without their read date, "
+            f"{len(books_new) - behind - undated} missing"
         )
         print(f"\nGoodreads books: {len(csv_books)}")
         print(f"Marked as synced: {already_there}")

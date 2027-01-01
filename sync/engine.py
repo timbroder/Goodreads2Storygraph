@@ -22,6 +22,7 @@ from .state import (
     mark_book_synced,
     save_state,
     should_skip_upload,
+    unsent_date_day,
 )
 from .storygraph import StoryGraphClient
 from .transform import count_books, parse_csv_to_books
@@ -175,7 +176,13 @@ def _sync_books(
         try:
             before = synced_before.get(book.book_id)
             date_sent = is_date_sent(book, before)
-            if client.add_book(book, send_date=not date_sent) or date_sent:
+            date_sent = client.add_book(
+                book,
+                send_date=not date_sent,
+                copied_on=unsent_date_day(before),
+                earlier_date=(before or {}).get("date_read", ""),
+            ) or date_sent
+            if date_sent:
                 date_read = book.date_read
             else:
                 date_read = (before or {}).get("date_read", "")
