@@ -227,16 +227,16 @@ class TestDeltaResult:
 
 
 @pytest.mark.parametrize("goodreads, storygraph, same", [
-    ("The Calculating Stars (Lady Astronaut Universe, #1)", "The Calculating Stars", True),
+    ("The Hobbit (The Lord of the Rings, #0)", "The Hobbit", True),
     ("One Piece, Volume 1: Romance Dawn", "One Piece, Vol. 1: Romance Dawn", True),
     ("Berserk Deluxe Edition Volume 14", "Berserk Deluxe Volume 14", True),
     ("The Dungeon Anarchist's Cookbook (Dungeon Crawler Carl, #3)",
      "The Dungeon Anarchist’s Cookbook: Dungeon Crawler Carl Book 3", True),
-    ("How to Be an Antiracist (One World Essentials)", "How to Be an Antiracist", True),
+    ("Pride and Prejudice (Penguin Classics)", "Pride and Prejudice", True),
     ("Julie (Julie of the Wolves, #2)", "Julie of the Wolves", False),
     ("Berserk Deluxe Edition Volume 14", "Berserk Deluxe Volume 13", False),
     ("Saga (Volume 2)", "Saga (Volume 3)", False),
-    ("Beard Science (Winston Brothers, #3)", "Beard in Mind", False),
+    ("The Two Towers (The Lord of the Rings, #2)", "The Return of the King", False),
     ("Dune (Dune, #1)", "Dune #2", False),
 ])
 def test_is_same_title(goodreads, storygraph, same):
