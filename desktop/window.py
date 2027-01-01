@@ -39,6 +39,9 @@ from .worker import UpdateWorker, Worker
 logger = logging.getLogger("sync.desktop")
 
 CHECK_SCHEDULE_EVERY_MS = 10 * 60 * 1000
+STORYGRAPH_EXPORT_LINK = (
+    '<a href="https://app.thestorygraph.com/user-export">get a new export from StoryGraph</a>'
+)
 
 Outcome = Union[SyncResult, Exception]
 
@@ -246,6 +249,9 @@ class MainWindow(QMainWindow):
         self.sync_file_action = QAction("Sync from a Goodreads Export File…", self)
         self.sync_file_action.triggered.connect(self._sync_file_clicked)
         file_menu.addAction(self.sync_file_action)
+        self.compare_action = QAction("Compare with StoryGraph Again…", self)
+        self.compare_action.triggered.connect(self._compare_clicked)
+        file_menu.addAction(self.compare_action)
 
         help_menu = self.menuBar().addMenu("Help")
         self.check_updates_action = QAction("Check for Updates", self)
@@ -293,6 +299,7 @@ class MainWindow(QMainWindow):
         self.add_button.setEnabled(not busy)
         self.sync_button.setEnabled(bool(ready) and not busy)
         self.sync_file_action.setEnabled(bool(self._accounts_for_file()) and not busy)
+        self.compare_action.setEnabled(bool(self._accounts_to_compare()) and not busy)
         self.stop_button.setVisible(syncing)
         self.stop_button.setEnabled(True)
         self.progress.setVisible(syncing)
@@ -417,17 +424,46 @@ class MainWindow(QMainWindow):
         return [a for a in self.settings.accounts if service.is_connected(a, STORYGRAPH)]
 
     def _sync_file_clicked(self) -> None:
-        accounts = self._accounts_for_file()
-        account = accounts[0]
-        if len(accounts) > 1:
-            names = [a.name for a in accounts]
-            name, ok = QInputDialog.getItem(self, APP_NAME, "Whose export is it?", names, 0, False)
-            if not ok:
-                return
-            account = accounts[names.index(name)]
+        account = self._ask_whose(self._accounts_for_file(), "Whose export is it?")
+        if account is None:
+            return
         path = choose_csv(self, f"Choose the Goodreads export for {account.name}")
         if path:
             self._start_sync([SyncRequest(account, goodreads_csv=path)])
+
+    def _accounts_to_compare(self) -> List[Account]:
+        return [
+            a for a in self.settings.accounts if service.is_ready(a) and service.has_synced_before(a)
+        ]
+
+    def _compare_clicked(self) -> None:
+        """Check every book again, for when the two sites have drifted apart."""
+        account = self._ask_whose(self._accounts_to_compare(), "Whose books do you want to compare?")
+        if account is None:
+            return
+        answer = QMessageBox.information(
+            self,
+            "Compare with StoryGraph",
+            "This finds books that are missing from StoryGraph or further along on Goodreads, and "
+            f"updates them.<br><br>First, {STORYGRAPH_EXPORT_LINK}. An old one won't do. "
+            "Then click OK and choose the file.",
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Ok:
+            return
+        path = choose_csv(self, f"Choose the StoryGraph export for {account.name}")
+        if path:
+            self._start_sync(
+                [SyncRequest(account, first_sync=service.FirstSync.COMPARE, storygraph_csv=path)]
+            )
+
+    def _ask_whose(self, accounts: List[Account], question: str) -> Optional[Account]:
+        """Choose an account, without asking if there's only one."""
+        if len(accounts) == 1:
+            return accounts[0]
+        names = [a.name for a in accounts]
+        name, ok = QInputDialog.getItem(self, APP_NAME, question, names, 0, False)
+        return accounts[names.index(name)] if ok else None
 
     def do_scheduled_work(self) -> None:
         """Start an automatic sync or look for updates, if it's time to."""
@@ -446,7 +482,7 @@ class MainWindow(QMainWindow):
 
     def _start_sync(self, requests: List[SyncRequest], automatic: bool = False) -> None:
         for request in requests:
-            if not service.has_synced_before(request.account):
+            if request.first_sync is None and not service.has_synced_before(request.account):
                 dialog = FirstSyncDialog(self, request.account)
                 if not dialog.exec():
                     return

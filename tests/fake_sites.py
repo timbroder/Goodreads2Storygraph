@@ -34,6 +34,9 @@ class FakeSites:
     def __init__(self, books):
         self.books = books
         self.missing_from_storygraph = set()  # Book Ids
+        self.libraries = {}  # By who is signed in to StoryGraph: shelf by uuid
+        self.button_text = str.capitalize  # How StoryGraph writes the names of shelves
+        self.last_year = 2030  # The latest year that a read can be given
         self.sign_in_automatically = True
         self.password = None  # Set to make sign-in pages ask for this password
         self.signed_out = set()  # Sites that ignore their session cookie
@@ -42,6 +45,11 @@ class FakeSites:
         self.close_window_on = None  # Hostname whose window the user closes on arrival
         self.actions = []  # What was done on StoryGraph, in order
         self.used_by = []  # Who did each of them
+
+    @property
+    def shelves(self):
+        """The library of someone who signed in without a password."""
+        return self.libraries.setdefault("1", {})
 
     def serve(self, context):
         """Answer every request made from a browser context."""
@@ -111,6 +119,19 @@ class FakeSites:
 
     # --- StoryGraph ---------------------------------------------------------------------
 
+    @staticmethod
+    def _is_found(book, search_term):
+        """StoryGraph finds books by any words from the title and author, but not by a series number."""
+        return set(search_term.lower().split()) <= set(f"{book['Title']} {book['Author']}".lower().split())
+
+    @staticmethod
+    def _search_result(book):
+        """As on the real site, the series is above the title and isn't part of it."""
+        title, _, series = book["Title"].partition(" (")
+        return f"""<div class="book-pane" data-book-id="uuid-{book["Book Id"]}">
+            <div class="book-title-author-and-series"><p><a>{series.rstrip(")").replace(",", "")}</a></p>
+            <h3><a>{title}</a></h3><p><a>{book["Author"]}</a></p></div></div>"""
+
     def _storygraph(self, path, query, cookies):
         if path == "/users/sign_in" and self.password:
             return self._password_page("sg_session", "user[email]", "user[password]")
@@ -119,27 +140,37 @@ class FakeSites:
         if "sg_session=" not in cookies or "storygraph" in self.signed_out:
             return "<h1>Welcome to The StoryGraph</h1>"
         nav = '<a href="/users/sign_out">Sign out</a>'
+        user = cookies.split("sg_session=")[1].split(";")[0]
+        library = self.libraries.setdefault(user, {})
 
         if path == "/did":
             self.actions.append(query)
-            self.used_by.append(cookies.split("sg_session=")[1].split(";")[0])
+            if "shelf" in query:
+                library[query["book"]] = query["shelf"]
+            self.used_by.append(user)
             return nav
         if path == "/browse":
             found = [
                 b for b in self.books
                 if b["Book Id"] not in self.missing_from_storygraph
-                and (query["search_term"] in b["ISBN13"] or query["search_term"].startswith(b["Title"]))
+                and (query["search_term"] in b["ISBN13"] or self._is_found(b, query["search_term"]))
             ]
-            return nav + "".join(f'<div class="book-pane" data-book-id="uuid-{b["Book Id"]}"></div>' for b in found)
+            return nav + "".join(self._search_result(b) for b in found)
         if path.startswith("/books/"):
             uuid = path.split("/")[-1]
-            done = f"location.href='/did?book={uuid}&shelf='+this.innerText"
-            options = "".join(
-                f'<button class="read-status-button" onclick="{done}">{shelf}</button>'
-                for shelf in ("read", "currently reading", "did not finish")
-            )
+            def button(shelf):
+                return (f'<button class="read-status-button" onclick="location.href=\'/did?book={uuid}'
+                        f'&shelf={shelf}\'">{self.button_text(shelf)}</button>')
+
+            current = library.get(uuid)
+            others = [s for s in ("to read", "read", "currently reading", "did not finish") if s != current]
+            if current:
+                first = f'<button class="read-status-label">{self.button_text(current)}</button>'
+            else:
+                first = button(others.pop(0))
+            options = "".join(button(shelf) for shelf in others)
             return f"""{nav}<div class="dropdown">
-                <button class="read-status-button" onclick="{done}">to read</button>
+                {first}
                 <button class="expand-dropdown-button"
                     onclick="document.getElementById('more').hidden=false">Expand dropdown menu</button>
                 <div id="more" hidden>{options}</div></div>
@@ -148,7 +179,9 @@ class FakeSites:
             selects = "".join(
                 f'<select name="new_read_instance[{part}]">'
                 + "".join(f"<option>{n}</option>" for n in numbers) + "</select>"
-                for part, numbers in (("day", range(1, 32)), ("month", range(1, 13)), ("year", range(2000, 2031)))
+                for part, numbers in (
+                    ("day", range(1, 32)), ("month", range(1, 13)), ("year", range(2000, self.last_year + 1)),
+                )
             )
             return f"""{nav}{selects}<button onclick="
                 const [d, m, y] = [...document.querySelectorAll('select')].map(s => s.value);

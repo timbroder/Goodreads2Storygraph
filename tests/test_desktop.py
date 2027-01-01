@@ -20,11 +20,12 @@ from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
 from desktop import autostart, browsers, dialogs, passwords, service, storage, updater, window
 from desktop.service import GOODREADS, STORYGRAPH, FirstSync, SyncRequest, explain
 from desktop.storage import DAY, Account, Settings
-from sync import browser as sync_browser
+from sync import browser as sync_browser, storygraph
 from sync.config import Config
 from sync.engine import SyncResult
 from sync.exceptions import GoodreadsExportError, LoginRequiredError, StoryGraphUploadError, SyncError
 from sync.selectors import StoryGraphSelectors
+from sync.state import load_state, mark_book_synced
 
 from .fake_sites import FakeSites, book, goodreads_csv
 
@@ -325,6 +326,41 @@ class TestWholeApp:
         assert result.synced == 2
         assert {a["book"] for a in sites.actions} == {"uuid-2", "uuid-3"}
 
+    @pytest.fixture
+    def signed_in(self, account, sites):
+        for site in (GOODREADS, STORYGRAPH):
+            assert service.sign_in(account, site, Event(), Event(), on_download=lambda: None)
+        return account
+
+    @pytest.mark.parametrize("button_text", [str.lower, str.capitalize])
+    def test_moves_books_already_on_storygraph(self, signed_in, sites, button_text):
+        sites.button_text = button_text
+        sites.shelves.update({"uuid-1": "currently reading", "uuid-3": "to read"})
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
+        assert sites.shelves == {"uuid-1": "read", "uuid-2": "to read", "uuid-3": "currently reading"}
+
+    def test_finds_books_by_title_without_mixing_up_a_series(self, signed_in, sites):
+        sites.books = [
+            book("1", "Julie of the Wolves (Julie of the Wolves, #1)", ISBN13=""),
+            book("2", "Julie (Julie of the Wolves, #2)", shelf="currently-reading", ISBN13=""),
+        ]
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
+        assert sites.shelves == {"uuid-1": "read", "uuid-2": "currently reading"}
+
+    def test_other_books_by_the_author_are_not_used_instead(self, signed_in, sites):
+        sites.books = [book("1", "Emma Two", ISBN13=""), book("2", "Emma", ISBN13="")]
+        sites.missing_from_storygraph = {"2"}
+        assert [b.title for b, _ in do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed] == ["Emma"]
+        assert sites.shelves == {"uuid-1": "read"}
+
+    def test_date_that_cannot_be_entered_is_recorded(self, signed_in, sites, data_dir, monkeypatch):
+        monkeypatch.setattr(storygraph, "ACTION_TIMEOUT_MS", 300)
+        sites.last_year = 2023
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
+        assert not [a for a in sites.actions if "finished" in a]
+        assert load_state("a1")["books"]["1"]["date_read"] == ""
+        assert list(data_dir.rglob("*date_not_set*"))  # A picture of the page, to see what was wrong
+
 
 class TestWindow:
     def test_closing_hides_when_syncing_daily_and_quits_otherwise(self, main_window):
@@ -376,6 +412,25 @@ class TestWindow:
         main_window.auto_sync.setChecked(True)
         main_window.do_scheduled_work()
         assert [request.account.name for request in synced] == ["Due"]
+
+    def test_comparing_again(self, main_window, account, monkeypatch):
+        requests = []
+        monkeypatch.setattr(main_window.worker, "sync", requests.extend)
+        monkeypatch.setattr(window.service, "is_ready", lambda account: True)
+        main_window._refresh()
+        assert not main_window.compare_action.isEnabled()  # It asks during the first sync
+
+        mark_book_synced(account.id, "1", "hash")
+        main_window._refresh()
+        monkeypatch.setattr(window, "choose_csv", lambda *args: "storygraph.csv")
+        monkeypatch.setattr(QMessageBox, "information", lambda *args: QMessageBox.StandardButton.Cancel)
+        main_window.compare_action.trigger()
+        assert requests == []
+        monkeypatch.setattr(QMessageBox, "information", lambda *args: QMessageBox.StandardButton.Ok)
+        main_window.compare_action.trigger()
+        assert [(r.account, r.first_sync, r.storygraph_csv) for r in requests] == [
+            (account, FirstSync.COMPARE, "storygraph.csv")
+        ]
 
     def test_first_sync_needs_a_file_to_compare(self, main_window, account):
         dialog = window.FirstSyncDialog(main_window, account)

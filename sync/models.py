@@ -3,6 +3,7 @@
 import hashlib
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Optional
 
 
@@ -14,6 +15,38 @@ def _clean_isbn(raw: str) -> str:
     cleaned = raw.strip()
     cleaned = cleaned.lstrip("=").strip('"')
     return cleaned
+
+
+def plain_title(title: str) -> str:
+    """
+    Remove the series that Goodreads adds to titles, as in "Dune (Dune, #1)".
+
+    Keeps "(Volume 2)", which may be all that tells two books apart.
+    """
+    return re.sub(r"\s*\(([^)]*#[^)]*|[^)\d]*)\)\s*$", "", title).strip() or title.strip()
+
+
+def main_title(title: str) -> str:
+    """Remove the series and the subtitle."""
+    return plain_title(title).split(":")[0].strip()
+
+
+def is_same_title(a: str, b: str) -> bool:
+    """
+    Check whether two sites' titles are for the same book.
+
+    Allows for a missing subtitle and small differences in wording, but not for a
+    different volume number.
+    """
+    full_a, full_b = _words(plain_title(a)), _words(plain_title(b))
+    if full_a == full_b or full_a == _words(main_title(b)) or full_b == _words(main_title(a)):
+        return True
+    same_numbers = re.findall(r"\d+", full_a) == re.findall(r"\d+", full_b)
+    return same_numbers and SequenceMatcher(None, full_a, full_b).ratio() >= 0.8
+
+
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.lower().replace("'", "").replace("’", "")))
 
 
 def _safe_int(value: str, default: int = 0) -> int:
@@ -96,6 +129,7 @@ class BookRecord:
             "read": "read",
             "currently-reading": "currently reading",
             "to-read": "to read",
+            "did-not-finish": "did not finish",
         }
         return mapping.get(self.exclusive_shelf, "to read")
 

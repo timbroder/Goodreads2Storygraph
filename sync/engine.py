@@ -84,6 +84,9 @@ def sync_csv(
     max_retries = config.max_retries if config.retry_failed_books else 0
     delta = compute_delta(csv_books, state, max_retries=max_retries)
     books = _least_recent_first(csv_books, state) if config.force_sync else delta.sync_books
+    if not config.force_sync:
+        # A long sync may be stopped early, so start with what matters most
+        books.sort(key=lambda book: book.exclusive_shelf != "currently-reading")
     logger.info(f"{prefix} Delta: "
                 f"{len(delta.new_books)} new, "
                 f"{len(delta.changed_books)} changed, "

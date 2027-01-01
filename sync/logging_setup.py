@@ -26,7 +26,7 @@ def setup_logging(log_level: str = "INFO") -> tuple[logging.Logger, str]:
 
     # Configure root logger
     logger = logging.getLogger("sync")
-    logger.setLevel(getattr(logging, log_level.upper(), logging.INFO))
+    logger.setLevel(logging.DEBUG)  # Each handler below has its own level
 
     # Clear existing handlers
     for handler in list(logger.handlers):

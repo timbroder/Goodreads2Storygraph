@@ -44,6 +44,13 @@ Tick **Sync automatically every day** to have the app do this by itself. The bro
 appear for each sync. To bring the app back, click its icon near the clock (Windows) or in the menu
 bar (Mac).
 
+### If your shelves don't match
+
+Choose **File > Compare with StoryGraph Again**. The app asks for a new export from StoryGraph, then
+copies any books that are missing and moves the ones that are further along on Goodreads, such as from
+"to read" to "currently reading". It leaves books alone if they're further along on StoryGraph, or if
+they're only on StoryGraph, so move those yourself.
+
 ### More than one person
 
 Click **Add Account** for each person. **Sync Now** and the daily sync go through all of them in turn,

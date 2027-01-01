@@ -7,9 +7,10 @@ import time
 import warnings
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Set
+from urllib.parse import urlencode
 
-from playwright.sync_api import Browser, Page
+from playwright.sync_api import Browser, Locator, Page
 
 from .exceptions import (
     BookNotFoundError,
@@ -17,12 +18,15 @@ from .exceptions import (
     LoginRequiredError,
     StoryGraphUploadError,
 )
-from .models import BookRecord
+from .models import BookRecord, is_same_title, main_title, plain_title
 from .paths import artifacts_dir, state_dir
 from .selectors import StoryGraphSelectors
 
 
 logger = logging.getLogger("sync.storygraph")
+
+# For things that are already on the page. Playwright would wait 30 seconds.
+ACTION_TIMEOUT_MS = 5000
 
 
 class StoryGraphClient:
@@ -34,6 +38,7 @@ class StoryGraphClient:
         self.password = password
         self.account_name = account_name
         self.page: Optional[Page] = None
+        self._evidence_saved: Set[str] = set()
         self.storage_state_path = state_dir() / f"playwright_storage_storygraph_{account_name}.json"
 
     def login(self) -> None:
@@ -170,17 +175,24 @@ class StoryGraphClient:
                 return uuid
             logger.debug(f"ISBN search returned no results for '{book.title}', trying title+author")
 
-        # Fall back to title + author search
-        search_term = f"{book.title} {book.author}"
-        uuid = self._search_for_book(search_term)
-        if uuid:
-            return uuid
+        # Fall back to title + author, then leave out the subtitle as well
+        for title in dict.fromkeys([plain_title(book.title), main_title(book.title)]):
+            uuid = self._search_for_book(f"{title} {book.author}", book.title)
+            if uuid:
+                return uuid
 
         return None
 
-    def _search_for_book(self, search_term: str) -> Optional[str]:
-        """Execute a search on StoryGraph and return the first result's UUID."""
-        url = f"{StoryGraphSelectors.BROWSE_URL}?search_term={search_term}"
+    def _search_for_book(self, search_term: str, title: Optional[str] = None) -> Optional[str]:
+        """
+        Execute a search on StoryGraph and return the UUID of the best result.
+
+        Args:
+            search_term: What to search for
+            title: The book's title, to skip results for other books by the same
+                author. Leave out when searching by ISBN, which finds just the one book.
+        """
+        url = f"{StoryGraphSelectors.BROWSE_URL}?{urlencode({'search_term': search_term})}"
         self.page.goto(url)
         self.page.wait_for_load_state("networkidle")
         self.page.wait_for_timeout(1000)  # Extra wait for Turbo rendering
@@ -189,10 +201,18 @@ class StoryGraphClient:
         if book_panes.count() == 0:
             return None
 
-        # Get the first result's UUID
-        first_pane = book_panes.first
-        uuid = first_pane.get_attribute(StoryGraphSelectors.BOOK_PANE_DATA_ID)
-        return uuid
+        best = book_panes.first
+        if title:
+            best = next((p for p in book_panes.all() if self._shows_title(p, title)), None)
+            if best is None:
+                logger.info(f"None of the {book_panes.count()} results for '{search_term}' has the right title")
+                return None
+        return best.get_attribute(StoryGraphSelectors.BOOK_PANE_DATA_ID)
+
+    def _shows_title(self, pane: Locator, title: str) -> bool:
+        """Check for a title in a search result. The series and author are on other lines."""
+        lines = pane.inner_text(timeout=ACTION_TIMEOUT_MS).splitlines()
+        return any(is_same_title(title, line) for line in lines if line.strip())
 
     def add_book(self, book: BookRecord, send_date: bool = True) -> bool:
         """
@@ -283,70 +303,58 @@ class StoryGraphClient:
             try:
                 # Shortcut: "Mark as finished" for read shelf
                 if shelf == "read":
-                    finished_btn = self.page.locator('button:has-text("Mark as finished"), button.mark-as-finished-btn').first
-                    if finished_btn.count() > 0 and finished_btn.is_visible():
+                    finished_btn = self.page.locator(
+                        'button:has-text("Mark as finished"):visible, button.mark-as-finished-btn:visible'
+                    ).first
+                    if finished_btn.count() > 0:
                         finished_btn.click()
                         self.page.wait_for_timeout(1500)
                         logger.debug("Marked as finished (read)")
                         return
 
-                # Click the chevron to open dropdown
-                expand_btn = self.page.locator('div.dropdown button.expand-dropdown-button').first
-                if expand_btn.count() > 0:
-                    expand_btn.click()
-                    self.page.wait_for_timeout(500)
-
-                    # Try multiple naming patterns for the shelf button
-                    for pattern in [target, f'Mark book as {target}', f'Mark as {target}']:
-                        option = self.page.locator(f'button:text-is("{pattern}")').first
-                        try:
-                            if option.count() > 0 and option.is_visible():
-                                option.click()
-                                self.page.wait_for_timeout(1500)
-                                logger.debug(f"Changed shelf to: {shelf}")
-                                return
-                        except Exception:
-                            continue
+                if self._choose_from_shelf_menu(shelf):
+                    return
             except Exception as e:
-                logger.debug(f"Dropdown shelf change failed: {e}")
+                logger.warning(f"Could not change the shelf: {e}")
 
         # Case 2: Book is NOT in library yet
         # The main button is button.read-status-button with text "to read"
         # (no button.read-status-label exists for non-library books)
         add_button = self.page.locator('button.read-status-button:visible').first
         try:
-            if add_button.count() > 0:
+            if status_btn.count() == 0 and add_button.count() > 0:
                 if shelf == "to read":
                     add_button.click()
                     self.page.wait_for_timeout(1500)
                     logger.debug("Added to To-Read")
                     return
-                else:
-                    # Open dropdown for other shelf options
-                    expand_btn = self.page.locator('div.dropdown button.expand-dropdown-button:visible').first
-                    if expand_btn.count() > 0:
-                        expand_btn.click()
-                        self.page.wait_for_timeout(500)
-
-                        # Try multiple naming patterns. Match the whole label, because
-                        # "read" is also part of "to read" and "currently reading".
-                        for pattern in [target, f'Mark as {target}', f'Mark book as {target}']:
-                            label = re.compile(rf"^\s*{re.escape(pattern)}\s*$", re.IGNORECASE)
-                            option = self.page.locator(
-                                'button.read-status-button:visible'
-                            ).filter(has_text=label).first
-                            try:
-                                if option.count() > 0:
-                                    option.click()
-                                    self.page.wait_for_timeout(1500)
-                                    logger.debug(f"Added to shelf: {shelf}")
-                                    return
-                            except Exception:
-                                continue
+                elif self._choose_from_shelf_menu(shelf):
+                    return
         except Exception as e:
-            logger.debug(f"Add-to-library failed: {e}")
+            logger.warning(f"Could not add to the library: {e}")
 
+        self._save_evidence("shelf_not_set")
         raise BookSyncError(f"Could not set shelf to '{shelf}' for book {uuid}")
+
+    def _choose_from_shelf_menu(self, shelf: str) -> bool:
+        """Open the menu next to a book's shelf and choose another. Returns False if it isn't there."""
+        menu = self.page.locator("div.dropdown button.expand-dropdown-button:visible").first
+        if menu.count() == 0:
+            return False
+        menu.click(timeout=ACTION_TIMEOUT_MS)
+        self.page.wait_for_timeout(500)
+
+        # Capitals and wording vary. Match the whole label, because "read" is also
+        # part of "to read" and "currently reading".
+        label = re.compile(rf"^\s*(mark (book )?as )?{re.escape(shelf)}\s*$", re.IGNORECASE)
+        for buttons in ("button.read-status-button:visible", "button:visible"):
+            option = self.page.locator(buttons).filter(has_text=label).first
+            if option.count() > 0:
+                option.click(timeout=ACTION_TIMEOUT_MS)
+                self.page.wait_for_timeout(1500)
+                logger.debug(f"Set shelf to: {shelf}")
+                return True
+        return False
 
     def _navigate_to_review_page(self, uuid: str) -> bool:
         """Navigate to the review page for a book.
@@ -489,9 +497,9 @@ class StoryGraphClient:
             finish_year = self.page.locator(StoryGraphSelectors.READ_FINISH_YEAR)
 
             if finish_day.count() > 0:
-                finish_day.select_option(day)
-                finish_month.select_option(month)
-                finish_year.select_option(year)
+                finish_day.select_option(day, timeout=ACTION_TIMEOUT_MS)
+                finish_month.select_option(month, timeout=ACTION_TIMEOUT_MS)
+                finish_year.select_option(year, timeout=ACTION_TIMEOUT_MS)
                 logger.debug(f"Set finish date: {year}-{month}-{day}")
 
                 # Submit the form
@@ -506,6 +514,7 @@ class StoryGraphClient:
                 logger.warning("Read history date fields not found")
         except Exception as e:
             logger.warning(f"Could not set read dates: {e}")
+        self._save_evidence("date_not_set")
         return False
 
     def wait_with_jitter(
@@ -568,6 +577,13 @@ class StoryGraphClient:
             logger.debug("Storage state saved")
         except Exception as e:
             logger.warning(f"Failed to save storage state: {e}")
+
+    def _save_evidence(self, name: str) -> None:
+        """Keep a copy of the page the first time something goes wrong in a sync."""
+        if name not in self._evidence_saved:
+            self._evidence_saved.add(name)
+            self._save_screenshot(name)
+            self._save_html(name)
 
     def _save_screenshot(self, name: str) -> None:
         """Save screenshot for debugging."""

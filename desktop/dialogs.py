@@ -161,7 +161,8 @@ class FirstSyncDialog(QDialog):
         )
         self._add_option(
             layout, FirstSync.COMPARE, "Some of them",
-            "Copies only the missing books. To find them, the app needs its StoryGraph export: "
+            "Copies the missing books, and moves any that are further along on Goodreads, such as "
+            "ones you've finished. To find them, the app needs its StoryGraph export: "
             '<a href="https://app.thestorygraph.com/user-export">get it from StoryGraph</a>, '
             "then choose the file here.",
         )

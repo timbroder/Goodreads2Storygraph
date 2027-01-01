@@ -49,7 +49,6 @@ class StoryGraphSelectors:
     BROWSE_URL = "https://app.thestorygraph.com/browse"
     SEARCH_RESULTS_BOOK_PANE = ".book-pane"
     BOOK_PANE_DATA_ID = "data-book-id"
-    BOOK_TITLE_LINK = ".book-title-author-and-series a"
 
     # Book page base URL (append UUID)
     BOOK_PAGE_URL = "https://app.thestorygraph.com/books"

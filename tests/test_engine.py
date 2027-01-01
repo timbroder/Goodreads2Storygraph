@@ -10,7 +10,7 @@ from sync import engine
 from sync.config import AccountConfig, Config
 from sync.exceptions import BookNotFoundError, BookSyncError, StoryGraphUploadError
 from sync.main import seed_state
-from sync.state import get_state_file, load_state
+from sync.state import get_state_file, load_state, mark_book_synced
 
 from .fake_sites import book, goodreads_csv
 
@@ -149,12 +149,57 @@ class TestSeedState:
         assert seed_state(goodreads, str(storygraph)) == 0
         assert set(load_state("default")["books"]) == {"1", "2"}  # By title, by ISBN
 
+    @pytest.mark.parametrize("goodreads_shelf, storygraph_status, is_sent", [
+        ("currently-reading", "to-read", True),
+        ("read", "currently-reading", True),
+        ("did-not-finish", "currently-reading", True),
+        ("read", "read", False),
+        ("currently-reading", "read", False),  # Finished on StoryGraph, so it's left alone
+        ("to-read", "currently-reading", False),
+        ("read", "did-not-finish", False),
+        ("read", "paused", False),
+        ("read", "", False),
+    ])
+    def test_sends_books_that_are_further_along_on_goodreads(
+        self, tmp_path, goodreads_shelf, storygraph_status, is_sent
+    ):
+        goodreads, storygraph = tmp_path / "g.csv", tmp_path / "s.csv"
+        goodreads.write_text(goodreads_csv([book("1", "Dune (Dune, #1)", shelf=goodreads_shelf)]), encoding="utf-8")
+        storygraph.write_text(f"Title,ISBN/UID,Read Status\nDune,,{storygraph_status}\n", encoding="utf-8")
+        assert seed_state(str(goodreads), str(storygraph)) == 0
+        assert ("1" not in load_state("default")["books"]) == is_sent
+
+    def test_comparing_again_remembers_which_dates_were_not_sent(self, goodreads, tmp_path):
+        mark_book_synced("default", "1", "hash", date_read="")
+        mark_book_synced("default", "2", "hash", date_read="2024/01/02")
+        storygraph = tmp_path / "storygraph.csv"
+        storygraph.write_text("Title,ISBN/UID,Read Status\nDune,,read\nEmma,,read\nPersuasion,,read\n", encoding="utf-8")
+        assert seed_state(goodreads, str(storygraph)) == 0
+        dates = {id: entry.get("date_read") for id, entry in load_state("default")["books"].items()}
+        assert dates == {"1": "", "2": "2024/01/02", "3": None}
+
+    def test_comparing_again_does_not_send_a_date_twice(self, sync, tmp_path):
+        """A book we copied can have another title on StoryGraph, so it looks missing."""
+        books = [book("1", "One", **{"Date Read": "2024/01/02"})]
+        assert sync(books).synced == 1
+        storygraph = tmp_path / "storygraph.csv"
+        storygraph.write_text("Title,ISBN/UID,Read Status\nUno,,read\n", encoding="utf-8")
+        assert seed_state(str(tmp_path / "library.csv"), str(storygraph)) == 0
+        assert sync(books).synced == 1
+        assert FakeClient.added == ["One"]  # The second time
+        assert FakeClient.dates_added == ["2024/01/02"]
+
     def test_rejects_a_goodreads_export_given_as_the_storygraph_one(self, goodreads):
         assert seed_state(goodreads, goodreads) == 1
         assert load_state("default") is None
 
 
 FORCE = {"force_sync": True}
+
+
+def test_starts_with_what_is_being_read(sync):
+    sync([book("1", "One"), book("2", "Two", shelf="to-read"), book("3", "Three", shelf="currently-reading")])
+    assert FakeClient.added == ["Three", "One", "Two"]
 
 
 def test_forcing_syncs_every_book_again(sync):
