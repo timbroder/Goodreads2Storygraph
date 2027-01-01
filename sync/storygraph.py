@@ -468,6 +468,9 @@ class StoryGraphClient:
     def _set_dates(self, uuid: str, date_read: str) -> bool:
         """Navigate to read history page and add a read with this finish date.
 
+        Does nothing if that would be a reread. Marking a book as read already counts
+        as one, so adding the date this way made StoryGraph list the book twice.
+
         Returns True if the date was submitted.
         """
         if not date_read:
@@ -496,6 +499,13 @@ class StoryGraphClient:
             finish_month = self.page.locator(StoryGraphSelectors.READ_FINISH_MONTH)
             finish_year = self.page.locator(StoryGraphSelectors.READ_FINISH_YEAR)
 
+            submit = self.page.locator(StoryGraphSelectors.READ_HISTORY_SUBMIT).first
+            if submit.count() > 0:
+                label = submit.get_attribute("value") or submit.inner_text()
+                if "reread" in label.lower():
+                    logger.info(f"Did not send the read date {date_read}, because it would add a second read")
+                    return False
+
             if finish_day.count() > 0:
                 finish_day.select_option(day, timeout=ACTION_TIMEOUT_MS)
                 finish_month.select_option(month, timeout=ACTION_TIMEOUT_MS)
@@ -503,7 +513,6 @@ class StoryGraphClient:
                 logger.debug(f"Set finish date: {year}-{month}-{day}")
 
                 # Submit the form
-                submit = self.page.locator(StoryGraphSelectors.READ_HISTORY_SUBMIT).first
                 if submit.count() > 0 and submit.is_visible():
                     submit.click()
                     self.page.wait_for_timeout(1000)

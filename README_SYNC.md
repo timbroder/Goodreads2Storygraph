@@ -26,7 +26,6 @@ This service automatically syncs your Goodreads library to TheStoryGraph using b
 - ✅ **Comprehensive logging** - Per-run logs with screenshots on failures
 - ✅ **Docker-based** - Isolated environment with all dependencies included
 - ✅ **Dry run mode** - Test without affecting your StoryGraph library
-- ✅ **No transformation** - Uploads raw Goodreads CSV (StoryGraph handles deduplication)
 
 ---
 
@@ -428,15 +427,17 @@ Storage state may expire randomly. Service will auto-retry with fresh login.
 ### 7. Network Dependency
 Requires stable internet connection. Transient failures will be logged but may cause sync to fail.
 
-### 8. No Incremental Sync
-Always uploads full library. StoryGraph handles deduplication server-side.
+### 8. Read Dates Aren't Copied
+Sending them added a second read to each book, so it's switched off for now.
 
 ---
 
 ## FAQ
 
 ### Q: Will this create duplicate books in StoryGraph?
-**A:** No. StoryGraph's import process handles deduplication automatically. Existing books are matched and updated, not duplicated.
+**A:** Books aren't added twice, but earlier versions added a second *read* to books that have a read
+date, so StoryGraph lists those books more than once. Current versions don't. Until that's fixed properly,
+read dates aren't copied.
 
 ### Q: How often should I run the sync?
 **A:** Once daily is recommended (default: 3 AM). More frequent syncing increases CAPTCHA and rate limit risks.
@@ -453,7 +454,7 @@ Always uploads full library. StoryGraph handles deduplication server-side.
 docker exec goodreads2storygraph-sync sh -c "FORCE_FULL_SYNC=true python -m sync.main"
 ```
 This goes through every book, at around half a minute each. If it's interrupted, run it again and it starts
-with the books it hasn't reached. Read dates StoryGraph already has aren't added twice. Leave
+with the books it hasn't reached. Leave
 `FORCE_FULL_SYNC=false` in `.env`, or every scheduled sync will do all of this again.
 
 ### Q: Some books are on the wrong shelf or missing a rating. How do I fix them?

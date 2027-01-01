@@ -195,7 +195,7 @@ class TestWholeApp:
         assert main_window.message.text() == "2 books copied to StoryGraph. 1 book couldn't be copied."
         assert main_window.failed_button.isVisible()
         assert {"book": "uuid-1", "shelf": "read"} in sites.actions
-        assert {"book": "uuid-1", "finished": "2024-3-9"} in sites.actions
+        assert not [a for a in sites.actions if "finished" in a]  # It would count as a reread
         assert {"book": "uuid-1", "stars": "5", "review": "Très bien – 五"} in sites.actions
         assert {"book": "uuid-2", "shelf": "to read"} in sites.actions
 
@@ -353,8 +353,19 @@ class TestWholeApp:
         assert [b.title for b, _ in do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed] == ["Emma"]
         assert sites.shelves == {"uuid-1": "read"}
 
+    def test_date_is_sent_unless_it_would_be_a_reread(self, signed_in, sites):
+        do_sync(signed_in, first_sync=FirstSync.COPY_ALL)
+        assert not [a for a in sites.actions if "finished" in a]
+        assert load_state("a1")["books"]["1"]["date_read"] == ""  # So it can be sent later
+
+        sites.add_read_button = "Add read"
+        sites.books[0] = {**sites.books[0], "My Rating": "4"}
+        do_sync(signed_in)
+        assert [a for a in sites.actions if "finished" in a] == [{"book": "uuid-1", "finished": "2024-3-9"}]
+
     def test_date_that_cannot_be_entered_is_recorded(self, signed_in, sites, data_dir, monkeypatch):
         monkeypatch.setattr(storygraph, "ACTION_TIMEOUT_MS", 300)
+        sites.add_read_button = "Add read"
         sites.last_year = 2023
         assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
         assert not [a for a in sites.actions if "finished" in a]

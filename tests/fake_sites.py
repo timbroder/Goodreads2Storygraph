@@ -37,6 +37,7 @@ class FakeSites:
         self.libraries = {}  # By who is signed in to StoryGraph: shelf by uuid
         self.button_text = str.capitalize  # How StoryGraph writes the names of shelves
         self.last_year = 2030  # The latest year that a read can be given
+        self.add_read_button = "Add reread"  # As on the real site, for a book that's been read
         self.sign_in_automatically = True
         self.password = None  # Set to make sign-in pages ask for this password
         self.signed_out = set()  # Sites that ignore their session cookie
@@ -183,9 +184,9 @@ class FakeSites:
                     ("day", range(1, 32)), ("month", range(1, 13)), ("year", range(2000, self.last_year + 1)),
                 )
             )
-            return f"""{nav}{selects}<button onclick="
+            return f"""{nav}{selects}<input onclick="
                 const [d, m, y] = [...document.querySelectorAll('select')].map(s => s.value);
-                location.href = `/did?book={query["book_id"]}&finished=${{y}}-${{m}}-${{d}}`">Save</button>"""
+                location.href = `/did?book={query["book_id"]}&finished=${{y}}-${{m}}-${{d}}`; return false" type="submit" value="{self.add_read_button}">"""
         if path == "/reviews/new":
             stars = "".join(f"<option>{n}</option>" for n in range(6))
             return f"""{nav}<select id="stars_integer">{stars}</select><div contenteditable=true>&nbsp;</div>

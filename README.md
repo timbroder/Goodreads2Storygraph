@@ -60,7 +60,6 @@ Manually exporting from Goodreads and importing to StoryGraph is tedious. This t
 - ✅ **Docker-Based** - No manual dependency management
 - ✅ **Comprehensive Logging** - Per-run logs with timestamps and error screenshots
 - ✅ **Dry Run Mode** - Test without affecting your StoryGraph library
-- ✅ **Zero Duplicates** - StoryGraph handles deduplication automatically
 
 ---
 
@@ -349,7 +348,7 @@ For more troubleshooting, see [README_SYNC.md](README_SYNC.md#troubleshooting).
 2. **CAPTCHA Risk** - Frequent automation may trigger CAPTCHA challenges
 3. **UI Changes** - Website updates may break selectors (requires updates to `sync/selectors.py`)
 4. **Terms of Service** - Automation may violate site ToS (use at your own risk)
-5. **Full Sync Only** - Uploads entire library each time (StoryGraph deduplicates)
+5. **Read Dates Aren't Copied** - Sending them added a second read to each book, so it's switched off for now
 6. **Network Dependency** - Requires stable internet connection
 
 ---
@@ -391,7 +390,9 @@ Please test thoroughly and include:
 ## ❓ FAQ
 
 **Q: Will this create duplicates in StoryGraph?**
-A: No. StoryGraph's import system handles deduplication automatically.
+A: Books aren't added twice, but earlier versions added a second *read* to books that have a read
+date, so StoryGraph lists those books more than once. Current versions don't. Until that's fixed properly,
+read dates aren't copied.
 
 **Q: How often should I sync?**
 A: Once daily (default) is recommended. More frequent syncing increases CAPTCHA risk.
