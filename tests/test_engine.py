@@ -22,6 +22,7 @@ class FakeClient:
     outcomes = {}
     added = []
     dates_added = []
+    changed = []  # For each book, whether it was changed on Goodreads
     replacing = []  # For each book, what is known about the date it may have on StoryGraph
     can_add_dates = True
 
@@ -31,9 +32,10 @@ class FakeClient:
     def login(self):
         pass
 
-    def add_book(self, record, send_date=True, copied_on=None, earlier_date=""):
+    def add_book(self, record, send_date=True, copied_on=None, earlier_date="", is_changed=False):
         FakeClient.added.append(record.title)
         FakeClient.replacing.append((copied_on, earlier_date))
+        FakeClient.changed.append(is_changed)
         if record.title in FakeClient.outcomes:
             raise FakeClient.outcomes[record.title]
         if send_date and record.date_read and FakeClient.can_add_dates:
@@ -53,6 +55,7 @@ def fake_client(monkeypatch, tmp_path):
     monkeypatch.setenv("DATA_PATH", str(tmp_path))
     monkeypatch.setattr(engine, "StoryGraphClient", FakeClient)
     FakeClient.outcomes, FakeClient.added = {}, []
+    FakeClient.changed = []
     FakeClient.dates_added, FakeClient.replacing, FakeClient.can_add_dates = [], [], True
 
 
@@ -84,6 +87,13 @@ def test_only_changed_books_are_synced_again(sync):
     changed = [book("1", "One", **{"My Review": "Loved it"})] + BOOKS[1:]
     assert sync(changed).synced == 1
     assert FakeClient.added == ["One"]
+
+
+def test_knows_which_books_were_changed_on_goodreads(sync):
+    sync(BOOKS[:1])
+    sync(BOOKS[:1], FORCE)
+    sync([book("1", "One", shelf="to-read")])
+    assert FakeClient.changed == [False, False, True]
 
 
 def test_reports_progress_before_each_book(sync):

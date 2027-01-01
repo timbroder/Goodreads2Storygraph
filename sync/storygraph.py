@@ -18,7 +18,7 @@ from .exceptions import (
     LoginRequiredError,
     StoryGraphUploadError,
 )
-from .models import BookRecord, is_same_title, main_title, plain_title
+from .models import SHELF_PROGRESS, BookRecord, is_further_along, is_same_title, main_title, plain_title
 from .paths import artifacts_dir, state_dir
 from .read_history import Read, ReadHistory, choose_step, parse_date
 from .selectors import StoryGraphSelectors
@@ -230,6 +230,7 @@ class StoryGraphClient:
         send_date: bool = True,
         copied_on: Optional[date] = None,
         earlier_date: str = "",
+        is_changed: bool = False,
     ) -> bool:
         """
         Add or update a single book on StoryGraph with full metadata.
@@ -239,6 +240,8 @@ class StoryGraphClient:
             send_date: Whether StoryGraph still needs the read date
             copied_on: The day the book was last copied, if its date wasn't saved then
             earlier_date: The read date StoryGraph was sent before, if any
+            is_changed: Whether the book was changed on Goodreads since it was last copied.
+                If not, and it's further along on StoryGraph, it stays on its shelf there.
 
         Returns:
             True if the read date has been dealt with
@@ -258,13 +261,20 @@ class StoryGraphClient:
             raise BookNotFoundError(
                 f"Could not find '{book.title}' by {book.author} on StoryGraph"
             )
-        logger.debug(f"Found book UUID: {uuid}")
+        logger.info(f"Found at {StoryGraphSelectors.BOOK_PAGE_URL}/{uuid}")
 
         try:
             # Step 2: Set shelf (this also adds the book to library if not already there)
             shelf = book.storygraph_shelf()
             current_shelf = self._open_book(uuid)
             is_moving = current_shelf != shelf
+            if (
+                is_moving and not is_changed
+                and (current_shelf or "").replace(" ", "-") in (*SHELF_PROGRESS, "paused")
+                and not is_further_along(shelf, than=current_shelf)
+            ):
+                logger.info(f"Left on StoryGraph's '{current_shelf}' shelf: {book.title}")
+                return False
             reads_before = None
             if is_moving:
                 if shelf == "read":
@@ -273,7 +283,7 @@ class StoryGraphClient:
                         copied_on = date.today()  # The next best way to tell which read we add
                 self._set_shelf(uuid, shelf, in_library=current_shelf is not None)
             else:
-                logger.debug(f"Book already on shelf: {shelf}")
+                logger.debug(f"Already on the '{shelf}' shelf")
 
             # Step 3: Set the read date. If Goodreads has none, StoryGraph shouldn't make one
             # up, except that a book finished since the last sync was finished about now.

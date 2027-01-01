@@ -181,6 +181,8 @@ def _sync_books(
                 send_date=not date_sent,
                 copied_on=unsent_date_day(before),
                 earlier_date=(before or {}).get("date_read", ""),
+                # Without a hash, it's being sent again for another reason
+                is_changed=(before or {}).get("row_hash", "") not in ("", book.row_hash()),
             ) or date_sent
             if date_sent:
                 date_read = book.date_read

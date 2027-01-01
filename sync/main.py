@@ -18,7 +18,7 @@ from .browser import launch_browser
 from .goodreads import GoodreadsClient
 from .isbn_lookup import enrich_csv_with_isbns
 from .logging_setup import setup_logging
-from .models import BookRecord
+from .models import SHELF_PROGRESS, BookRecord, is_further_along
 from .state import calculate_csv_hash, load_state, save_state
 from .transform import count_books, parse_csv_to_books, validate_csv
 
@@ -236,10 +236,6 @@ def _title_key(title: str) -> str:
     return re.sub(r"\s*\([^)]*#[^)]*\)\s*$", "", title).strip().lower()
 
 
-# How far along a book is, by its StoryGraph "Read Status"
-_PROGRESS = {"to-read": 0, "currently-reading": 1, "did-not-finish": 2, "read": 2}
-
-
 def _load_storygraph_books(storygraph_csv: str) -> tuple[dict, dict]:
     """
     Parse a StoryGraph export CSV.
@@ -258,7 +254,7 @@ def _load_storygraph_books(storygraph_csv: str) -> tuple[dict, dict]:
 
     def add(books: dict, key: str, status: str, dates: set) -> None:
         known_status, known_dates = books.get(key, (status, set()))
-        further = max(known_status, status, key=lambda s: _PROGRESS.get(s, -1))
+        further = max(known_status, status, key=lambda s: SHELF_PROGRESS.get(s, -1))
         books[key] = (further, known_dates | dates)
 
     with open(storygraph_csv, "r", encoding="utf-8-sig") as f:
@@ -287,9 +283,7 @@ def _is_behind(book: BookRecord, storygraph_status: str) -> bool:
     Never true the other way round, so that books someone has finished on StoryGraph
     aren't put back. Statuses we don't know, such as paused, are left alone.
     """
-    if storygraph_status not in _PROGRESS:
-        return False
-    return _PROGRESS[book.storygraph_shelf().replace(" ", "-")] > _PROGRESS[storygraph_status]
+    return is_further_along(book.storygraph_shelf(), storygraph_status)
 
 
 def seed_state(goodreads_csv: str, storygraph_csv: str = None, account_name: str = "default") -> int:

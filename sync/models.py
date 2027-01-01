@@ -17,6 +17,16 @@ def _clean_isbn(raw: str) -> str:
     return cleaned
 
 
+# How far along a book is on each of StoryGraph's shelves, as written in its exports
+SHELF_PROGRESS = {"to-read": 0, "currently-reading": 1, "did-not-finish": 2, "read": 2}
+
+
+def is_further_along(shelf: str, than: str) -> bool:
+    """Compare two StoryGraph shelves. Never true for ones we don't know, such as paused."""
+    shelf, than = shelf.replace(" ", "-"), than.replace(" ", "-")
+    return than in SHELF_PROGRESS and SHELF_PROGRESS.get(shelf, -1) > SHELF_PROGRESS[than]
+
+
 def plain_title(title: str) -> str:
     """
     Remove the series that Goodreads adds to titles, as in "Dune (Dune, #1)".

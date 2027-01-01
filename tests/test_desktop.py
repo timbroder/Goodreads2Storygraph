@@ -97,6 +97,9 @@ def sites(monkeypatch):
     # Pages served from memory don't need the pauses that real sites do
     pause = Page.wait_for_timeout
     monkeypatch.setattr(Page, "wait_for_timeout", lambda page, ms: pause(page, min(ms, 50)))
+    # They have no requests to wait for after loading, and "networkidle" takes half a second to say so
+    wait = Page.wait_for_load_state
+    monkeypatch.setattr(Page, "wait_for_load_state", lambda page, state=None, **options: wait(page, "load", **options))
     monkeypatch.setattr(service, "Config", lambda accounts: Config(accounts, sync_delay_min=0, sync_delay_max=0))
     return fake
 
@@ -344,10 +347,29 @@ class TestWholeApp:
     def test_rereading(self, signed_in, sites, shelf_forms, succeeds):
         """StoryGraph has another name for this, so only the form shows which shelf it is."""
         sites.shelf_forms = shelf_forms
+        sites.books = [book("1", "Dune")]
+        do_sync(signed_in, first_sync=FirstSync.COPY_ALL)
         sites.books = [book("1", "Dune", shelf="currently-reading")]
-        sites.shelves["uuid-1"] = "read"
-        assert len(do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed) == (not succeeds)
+        assert len(do_sync(signed_in).failed) == (not succeeds)
         assert sites.shelves["uuid-1"] == ("currently reading" if succeeds else "read")
+
+    @pytest.mark.parametrize("goodreads, storygraph", [
+        ("to-read", "read"), ("to-read", "currently reading"), ("currently-reading", "read"),
+        ("read", "did not finish"), ("read", "paused"),
+    ])
+    def test_books_further_along_on_storygraph_are_left_there(self, signed_in, sites, goodreads, storygraph):
+        sites.books = [book("1", "Dune", shelf=goodreads, **{"Date Read": "2024/03/09"})]
+        sites.shelves["uuid-1"] = storygraph
+        sites.add_read("uuid-1", finish="2020/05/05")
+        assert do_sync(signed_in, first_sync=FirstSync.COPY_ALL).failed == []
+        assert (sites.shelves, sites.reads) == ({"uuid-1": storygraph}, {"uuid-1": ["2020/05/05"]})
+
+    def test_books_go_back_if_that_was_done_on_goodreads(self, signed_in, sites):
+        sites.books = [book("1", "Dune")]
+        do_sync(signed_in, first_sync=FirstSync.COPY_ALL)
+        sites.books = [book("1", "Dune", shelf="to-read")]
+        do_sync(signed_in)
+        assert sites.shelves == {"uuid-1": "to read"}
 
     def test_shelves_without_forms(self, signed_in, sites):
         sites.shelf_forms = False
